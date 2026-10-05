@@ -1,0 +1,160 @@
+package com.salescentral.sdk
+
+import android.app.Activity
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.ProductDetails
+import com.android.billingclient.api.Purchase
+import org.json.JSONObject
+import java.util.Collections
+
+/**
+ * Scriptable [PlayStore] — stands in for Google Play's `BillingClient` in the
+ * JVM tests, the way [FakeTransport] stands in for the network.
+ *
+ * Play's own value types are real: [BillingResult] comes from its public
+ * builder and [Purchase] from its public `Purchase(originalJson, signature)`
+ * constructor, which parses the JSON Play hands the device (field names as
+ * the library reads them: `orderId`, `packageName`, `productId`,
+ * `purchaseTime`, `purchaseState` — 0 purchased, 4 pending — `purchaseToken`,
+ * `quantity`, `autoRenewing`, `acknowledged`, `obfuscatedAccountId`; see
+ * [purchase]).
+ */
+internal class FakePlayStore : PlayStore {
+
+    /** Every call, in order — e.g. `"acknowledge:tok-1"`, `"queryPurchases:subs"`. */
+    val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    /** Answer for [ensureReady]; throw to simulate Play being unreachable. */
+    var ready: () -> Unit = {}
+
+    /** What Play lists, per product type. Mutable: tests change it between sweeps. */
+    val owned: MutableMap<String, MutableList<Purchase>> = mutableMapOf(
+        BillingClient.ProductType.INAPP to mutableListOf(),
+        BillingClient.ProductType.SUBS to mutableListOf(),
+    )
+
+    /** Response code for [queryPurchases], per product type (default OK). */
+    val purchasesQueryCode: MutableMap<String, Int> = mutableMapOf()
+
+    /** Scripted acknowledge / consume answers, consumed in order; OK once exhausted. */
+    val acknowledgeAnswers: ArrayDeque<Int> = ArrayDeque()
+    val consumeAnswers: ArrayDeque<Int> = ArrayDeque()
+
+    /** Product-details answers: type → (found ids are reported by [ProductQueryResult.products], always empty here). */
+    val productQueries: MutableList<Pair<String, List<String>>> = Collections.synchronizedList(mutableListOf())
+    var productQueryCode: Int = BillingClient.BillingResponseCode.OK
+    var unfetched: Map<String, String> = emptyMap()
+
+    private var listener: ((BillingResult, List<Purchase>?) -> Unit)? = null
+
+    override suspend fun ensureReady() {
+        calls += "ensureReady"
+        ready()
+    }
+
+    override suspend fun queryProductDetails(type: String, ids: List<String>): ProductQueryResult {
+        calls += "queryProductDetails:$type:${ids.joinToString(",")}"
+        productQueries += type to ids
+        return ProductQueryResult(result(productQueryCode), emptyList(), unfetched.filterKeys { it in ids })
+    }
+
+    override suspend fun queryPurchases(type: String): PurchasesQueryResult {
+        calls += "queryPurchases:$type"
+        val code = purchasesQueryCode[type] ?: BillingClient.BillingResponseCode.OK
+        val list = if (code == BillingClient.BillingResponseCode.OK) synchronized(owned) { owned[type].orEmpty().toList() } else emptyList()
+        return PurchasesQueryResult(result(code), list)
+    }
+
+    override suspend fun launchBillingFlow(
+        activity: Activity,
+        product: ProductDetails,
+        offerToken: String?,
+        obfuscatedAccountId: String?,
+    ): BillingResult = throw AssertionError("tests launch through PlayBillingConnector.purchaseFlow")
+
+    override suspend fun acknowledge(purchaseToken: String): BillingResult {
+        calls += "acknowledge:$purchaseToken"
+        val code = synchronized(acknowledgeAnswers) { acknowledgeAnswers.removeFirstOrNull() } ?: BillingClient.BillingResponseCode.OK
+        if (code == BillingClient.BillingResponseCode.OK) markAcknowledged(purchaseToken)
+        return result(code)
+    }
+
+    override suspend fun consume(purchaseToken: String): BillingResult {
+        calls += "consume:$purchaseToken"
+        val code = synchronized(consumeAnswers) { consumeAnswers.removeFirstOrNull() } ?: BillingClient.BillingResponseCode.OK
+        if (code == BillingClient.BillingResponseCode.OK) {
+            // A consumed one-time product leaves Play's list (and can be bought again).
+            synchronized(owned) { owned.values.forEach { list -> list.removeAll { it.purchaseToken == purchaseToken } } }
+        }
+        return result(code)
+    }
+
+    override fun setPurchasesUpdatedListener(listener: (BillingResult, List<Purchase>?) -> Unit) {
+        this.listener = listener
+    }
+
+    override fun shutdown() {
+        calls += "shutdown"
+    }
+
+    /** Deliver a `PurchasesUpdatedListener` callback, as Play does after the sheet closes. */
+    fun deliver(code: Int, purchases: List<Purchase>? = null, debugMessage: String = "") {
+        val l = listener ?: throw AssertionError("connector never registered a purchases listener")
+        l(result(code, debugMessage), purchases)
+    }
+
+    fun own(type: String, purchase: Purchase) {
+        synchronized(owned) { owned.getOrPut(type) { mutableListOf() } += purchase }
+    }
+
+    fun acknowledgeCalls(): List<String> = calls.filter { it.startsWith("acknowledge:") }
+    fun consumeCalls(): List<String> = calls.filter { it.startsWith("consume:") }
+
+    private fun markAcknowledged(token: String) {
+        synchronized(owned) {
+            for ((_, list) in owned) {
+                val i = list.indexOfFirst { it.purchaseToken == token }
+                if (i >= 0) {
+                    val json = JSONObject(list[i].originalJson).put("acknowledged", true)
+                    list[i] = Purchase(json.toString(), list[i].signature)
+                }
+            }
+        }
+    }
+
+    companion object {
+        fun result(code: Int, debugMessage: String = ""): BillingResult =
+            BillingResult.newBuilder().setResponseCode(code).setDebugMessage(debugMessage).build()
+
+        /**
+         * A Play purchase as the device receives it. [state] is Play's JSON
+         * `purchaseState` (0 purchased, 4 pending — what `Purchase.getPurchaseState()`
+         * maps to PURCHASED / PENDING).
+         */
+        fun purchase(
+            productId: String,
+            token: String,
+            state: Int = 0,
+            acknowledged: Boolean = false,
+            autoRenewing: Boolean = false,
+            orderId: String? = "GPA.3300-0000-0000-00000",
+            purchaseTime: Long = 1_790_000_000_000,
+            accountId: String? = "u1",
+        ): Purchase {
+            val json = JSONObject().apply {
+                orderId?.let { put("orderId", it) }
+                put("packageName", "app.goai")
+                put("productId", productId)
+                put("purchaseTime", purchaseTime)
+                put("purchaseState", state)
+                put("purchaseToken", token)
+                put("quantity", 1)
+                put("autoRenewing", autoRenewing)
+                put("acknowledged", acknowledged)
+                accountId?.let { put("obfuscatedAccountId", it) }
+            }
+            return Purchase(json.toString(), "sig-$token")
+        }
+    }
+}

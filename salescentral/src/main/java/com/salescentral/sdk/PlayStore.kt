@@ -1,0 +1,215 @@
+package com.salescentral.sdk
+
+import android.app.Activity
+import android.content.Context
+import com.android.billingclient.api.AcknowledgePurchaseParams
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingClientStateListener
+import com.android.billingclient.api.BillingFlowParams
+import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.ConsumeParams
+import com.android.billingclient.api.PendingPurchasesParams
+import com.android.billingclient.api.ProductDetails
+import com.android.billingclient.api.Purchase
+import com.android.billingclient.api.QueryProductDetailsParams
+import com.android.billingclient.api.QueryPurchasesParams
+import com.android.billingclient.api.UnfetchedProduct
+import com.android.billingclient.api.acknowledgePurchase
+import com.android.billingclient.api.consumePurchase
+import com.android.billingclient.api.queryPurchasesAsync
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * The Google Play Billing operations [PlayBillingConnector] needs, behind a
+ * seam: a real [BillingClient] needs a device, so the JVM tests drive every
+ * billing path (product queries, the purchase sheet's outcomes, the purchase
+ * listener, acknowledge / consume results, the sweep) through a fake of this
+ * interface instead. Production: [BillingClientPlayStore].
+ *
+ * Play's own value types ([BillingResult], [Purchase]) cross the seam
+ * unchanged — both are constructible off-device. [ProductDetails] is not
+ * (its constructor is package-private), so nothing in the connector's
+ * testable logic reads one; it only passes it through to [launchBillingFlow].
+ */
+internal interface PlayStore {
+
+    /** Connect, or reuse the live connection. Throws [SalesError.Network] when Play is unreachable. */
+    suspend fun ensureReady()
+
+    /** Product details for [ids], all of one Play product [type] ([BillingClient.ProductType]). */
+    suspend fun queryProductDetails(type: String, ids: List<String>): ProductQueryResult
+
+    /**
+     * What Play currently lists for [type]: active subscriptions, or one-time
+     * products not yet consumed — Play's own record of what still needs
+     * processing, which is why it doubles as the SDK's durable retry queue.
+     */
+    suspend fun queryPurchases(type: String): PurchasesQueryResult
+
+    /** Open Play's purchase sheet (on the main thread). */
+    suspend fun launchBillingFlow(
+        activity: Activity,
+        product: ProductDetails,
+        offerToken: String?,
+        obfuscatedAccountId: String?,
+    ): BillingResult
+
+    suspend fun acknowledge(purchaseToken: String): BillingResult
+
+    suspend fun consume(purchaseToken: String): BillingResult
+
+    /** Receives every `PurchasesUpdatedListener` callback. Set once, by the connector. */
+    fun setPurchasesUpdatedListener(listener: (BillingResult, List<Purchase>?) -> Unit)
+
+    /** Release the Play connection ([SalesCentral.reset]). */
+    fun shutdown()
+}
+
+/** [PlayStore.queryProductDetails]'s answer: what Play returned, and why the rest came back empty. */
+internal class ProductQueryResult(
+    val billingResult: BillingResult,
+    val products: List<ProductDetails>,
+    /** Product id → Play's reason it was not returned (Play Billing 8+ reports these). */
+    val unfetched: Map<String, String>,
+)
+
+/** [PlayStore.queryPurchases]'s answer. */
+internal class PurchasesQueryResult(
+    val billingResult: BillingResult,
+    val purchases: List<Purchase>,
+)
+
+/** The production [PlayStore]: one [BillingClient] for the process. */
+internal class BillingClientPlayStore(context: Context) : PlayStore {
+
+    @Volatile
+    private var purchasesUpdated: ((BillingResult, List<Purchase>?) -> Unit)? = null
+
+    private val billingClient: BillingClient = BillingClient.newBuilder(context.applicationContext)
+        .setListener { result, purchases -> purchasesUpdated?.invoke(result, purchases) }
+        // Play Billing 7 replaced the no-arg enablePendingPurchases() (removed in 8.0) with
+        // this params form; enableOneTimeProducts() alone is Google's documented functional
+        // equivalent of the old call, so pending-purchase behaviour is unchanged: one-time
+        // products may go PENDING (the purchase returns PurchaseResult.Pending, the
+        // observer uploads them once they resolve). Prepaid-plan pending transactions are
+        // deliberately NOT opted into — that would be a behaviour change, not a migration.
+        .enablePendingPurchases(PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
+        .build()
+
+    private val connectMutex = Mutex()
+
+    override fun setPurchasesUpdatedListener(listener: (BillingResult, List<Purchase>?) -> Unit) {
+        purchasesUpdated = listener
+    }
+
+    override suspend fun ensureReady() {
+        if (billingClient.isReady) return
+        connectMutex.withLock {
+            if (billingClient.isReady) return
+            val deferred = CompletableDeferred<BillingResult>()
+            billingClient.startConnection(object : BillingClientStateListener {
+                override fun onBillingSetupFinished(result: BillingResult) {
+                    deferred.complete(result)
+                }
+
+                override fun onBillingServiceDisconnected() {
+                    // Reconnection happens lazily on the next ensureReady().
+                    SalesLog.debug(SalesLog.Category.OBSERVER, "billing service disconnected")
+                }
+            })
+            val result = deferred.await()
+            if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+                throw SalesError.Network("Play Billing connection failed: ${result.debugMessage} (${result.responseCode})")
+            }
+            SalesLog.info(SalesLog.Category.OBSERVER, "Play Billing connected")
+        }
+    }
+
+    /**
+     * Play Billing 8 changed the product-details listener to deliver a
+     * `QueryProductDetailsResult` (fetched + unfetched products) instead of a
+     * bare list. The billing-ktx `queryProductDetails` suspend wrapper still
+     * flattens that back to the list and drops the unfetched half, so this
+     * bridges the raw async API directly to keep the per-product status codes
+     * the connector logs.
+     */
+    override suspend fun queryProductDetails(type: String, ids: List<String>): ProductQueryResult {
+        val params = QueryProductDetailsParams.newBuilder()
+            .setProductList(
+                ids.map {
+                    QueryProductDetailsParams.Product.newBuilder()
+                        .setProductId(it)
+                        .setProductType(type)
+                        .build()
+                },
+            )
+            .build()
+        val deferred = CompletableDeferred<ProductQueryResult>()
+        billingClient.queryProductDetailsAsync(params) { billingResult, result ->
+            deferred.complete(
+                ProductQueryResult(
+                    billingResult = billingResult,
+                    products = result?.productDetailsList.orEmpty(),
+                    unfetched = result?.unfetchedProductList.orEmpty()
+                        .associate { it.productId to unfetchedReason(it.statusCode) },
+                ),
+            )
+        }
+        return deferred.await()
+    }
+
+    private fun unfetchedReason(code: Int): String = when (code) {
+        UnfetchedProduct.StatusCode.INVALID_PRODUCT_ID_FORMAT -> "invalid product id format"
+        UnfetchedProduct.StatusCode.PRODUCT_NOT_FOUND -> "product not found"
+        UnfetchedProduct.StatusCode.NO_ELIGIBLE_OFFER -> "no eligible offer"
+        else -> "status $code"
+    }
+
+    override suspend fun queryPurchases(type: String): PurchasesQueryResult {
+        val result = billingClient.queryPurchasesAsync(
+            QueryPurchasesParams.newBuilder().setProductType(type).build(),
+        )
+        return PurchasesQueryResult(result.billingResult, result.purchasesList)
+    }
+
+    override suspend fun launchBillingFlow(
+        activity: Activity,
+        product: ProductDetails,
+        offerToken: String?,
+        obfuscatedAccountId: String?,
+    ): BillingResult {
+        val paramsBuilder = BillingFlowParams.ProductDetailsParams.newBuilder()
+            .setProductDetails(product)
+        offerToken?.let { paramsBuilder.setOfferToken(it) }
+        val flowBuilder = BillingFlowParams.newBuilder()
+            .setProductDetailsParamsList(listOf(paramsBuilder.build()))
+        // Stamp the purchase with our user id (the analog of Apple's
+        // appAccountToken) — Google echoes it back on the purchase so the
+        // server can tie webhooks to this user.
+        obfuscatedAccountId?.let { flowBuilder.setObfuscatedAccountId(it) }
+        return withContext(Dispatchers.Main) {
+            billingClient.launchBillingFlow(activity, flowBuilder.build())
+        }
+    }
+
+    override suspend fun acknowledge(purchaseToken: String): BillingResult =
+        billingClient.acknowledgePurchase(
+            AcknowledgePurchaseParams.newBuilder().setPurchaseToken(purchaseToken).build(),
+        )
+
+    override suspend fun consume(purchaseToken: String): BillingResult =
+        billingClient.consumePurchase(
+            ConsumeParams.newBuilder().setPurchaseToken(purchaseToken).build(),
+        ).billingResult
+
+    override fun shutdown() {
+        try {
+            billingClient.endConnection()
+        } catch (_: Exception) {
+        }
+    }
+}
