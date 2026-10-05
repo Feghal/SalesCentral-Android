@@ -341,6 +341,26 @@ class PlayPurchaseFlowTest {
     }
 
     @Test
+    fun `a purchase query Play never answers on the already-owned path gives up after 20 s`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.play.hangQueries = true
+        rig.play.onLaunch = { FakePlayStore.result(BillingResponseCode.ITEM_ALREADY_OWNED) }
+
+        val thrown = runCatching {
+            rig.connector.purchase(activity, FakePlayStore.productDetails(weekly, ProductType.SUBS, listOf("weekly-base")))
+        }.exceptionOrNull()
+        assertTrue("$thrown", thrown is SalesError.Network)
+
+        // The purchase lock is free again: the next purchase goes ahead.
+        rig.play.hangQueries = false
+        rig.sheetAnswers(BillingResponseCode.USER_CANCELED)
+        assertEquals(
+            PurchaseResult.UserCancelled,
+            rig.connector.purchase(activity, FakePlayStore.productDetails(tokens, ProductType.INAPP)),
+        )
+    }
+
+    @Test
     fun `already owned but nowhere in Play's list is NotEntitled`() = rigTest { rig ->
         rig.bootstrap()
         rig.play.onLaunch = { FakePlayStore.result(BillingResponseCode.ITEM_ALREADY_OWNED) }

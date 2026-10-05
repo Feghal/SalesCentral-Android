@@ -7,6 +7,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -115,6 +116,42 @@ class PlayPurchaseRetryTest {
         assertEquals(4, rig.play.consumeCalls().size)
         assertEquals(1, rig.uploads().size)
         assertTrue("nothing left to wait for", monitor.stopped)
+    }
+
+    @Test
+    fun `an acknowledge Play never answers is cut off after 20 s and finished later`() = rigTest { rig ->
+        // Fix round 1, I-3: a hung call held the processing lock — and with it
+        // every purchase's finish — for the life of the process.
+        rig.bootstrap()
+        startObserving(rig)
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        rig.transport.enqueue(200, applied(weekly, "tok-1"))
+        rig.play.hangAcknowledges = 1
+
+        val startedAt = currentTime
+        val result = rig.buy(weekly, bought)
+
+        assertTrue("applied: the user has it", result is PurchaseResult.Success)
+        assertEquals("one try, not three: a hang is not retried in the call", PlayBillingConnector.PLAY_CALL_TIMEOUT_MS, currentTime - startedAt)
+        assertEquals(PurchaseRecord.State.APPLIED, ledgerRecord(rig, "tok-1")?.state)
+
+        advanceTimeBy(PlayBillingConnector.RETRY_BACKOFF_MS[0] + 1)
+        runCurrent()
+        assertEquals(2, rig.play.acknowledgeCalls().size)
+        assertEquals(PurchaseRecord.State.FINISHED, ledgerRecord(rig, "tok-1")?.state)
+    }
+
+    @Test
+    fun `a purchase query Play never answers fails the sweep after 20 s, which backs off`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.play.hangQueries = true
+
+        rig.connector.startObserving()
+        advanceTimeBy(PlayBillingConnector.PLAY_CALL_TIMEOUT_MS * 2 + 1)
+        runCurrent()
+
+        assertEquals("both queries were cut off; no busy loop", 2, rig.play.calls.count { it.startsWith("queryPurchases") })
     }
 
     @Test

@@ -5,6 +5,7 @@ import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingResult
 import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
+import kotlinx.coroutines.awaitCancellation
 import org.json.JSONObject
 import java.util.Collections
 
@@ -44,6 +45,13 @@ internal class FakePlayStore : PlayStore {
      */
     var staleCache = false
 
+    /** The next N acknowledge / consume calls never answer (Play hung); 0 = answer. */
+    var hangAcknowledges = 0
+    var hangConsumes = 0
+
+    /** Purchase / product queries never answer while true. */
+    var hangQueries = false
+
     /** Scripted acknowledge / consume answers, consumed in order; OK once exhausted. */
     val acknowledgeAnswers: ArrayDeque<Int> = ArrayDeque()
     val consumeAnswers: ArrayDeque<Int> = ArrayDeque()
@@ -71,6 +79,7 @@ internal class FakePlayStore : PlayStore {
 
     override suspend fun queryProductDetails(type: String, ids: List<String>): ProductQueryResult {
         calls += "queryProductDetails:$type:${ids.joinToString(",")}"
+        if (hangQueries) awaitCancellation()
         productQueries += type to ids
         val found = catalog.filter { it.productType == type && it.productId in ids }
         return ProductQueryResult(result(productQueryCode), found, unfetched.filterKeys { it in ids })
@@ -78,6 +87,7 @@ internal class FakePlayStore : PlayStore {
 
     override suspend fun queryPurchases(type: String): PurchasesQueryResult {
         calls += "queryPurchases:$type"
+        if (hangQueries) awaitCancellation()
         val code = purchasesQueryCode[type] ?: BillingClient.BillingResponseCode.OK
         val list = if (code == BillingClient.BillingResponseCode.OK) synchronized(owned) { owned[type].orEmpty().toList() } else emptyList()
         return PurchasesQueryResult(result(code), list)
@@ -96,6 +106,10 @@ internal class FakePlayStore : PlayStore {
 
     override suspend fun acknowledge(purchaseToken: String): BillingResult {
         calls += "acknowledge:$purchaseToken"
+        if (hangAcknowledges > 0) {
+            hangAcknowledges--
+            awaitCancellation()
+        }
         val code = synchronized(acknowledgeAnswers) { acknowledgeAnswers.removeFirstOrNull() } ?: BillingClient.BillingResponseCode.OK
         if (code == BillingClient.BillingResponseCode.OK && !staleCache) markAcknowledged(purchaseToken)
         return result(code)
@@ -103,6 +117,10 @@ internal class FakePlayStore : PlayStore {
 
     override suspend fun consume(purchaseToken: String): BillingResult {
         calls += "consume:$purchaseToken"
+        if (hangConsumes > 0) {
+            hangConsumes--
+            awaitCancellation()
+        }
         val code = synchronized(consumeAnswers) { consumeAnswers.removeFirstOrNull() } ?: BillingClient.BillingResponseCode.OK
         if (code == BillingClient.BillingResponseCode.OK && !staleCache) {
             // A consumed one-time product leaves Play's list (and can be bought again).

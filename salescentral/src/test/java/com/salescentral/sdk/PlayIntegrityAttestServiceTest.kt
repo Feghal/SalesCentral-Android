@@ -2,6 +2,7 @@ package com.salescentral.sdk
 
 import android.app.Activity
 import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks
 import com.google.android.play.core.integrity.IntegrityDialogRequest
 import com.google.android.play.core.integrity.IntegrityManager
@@ -9,6 +10,9 @@ import com.google.android.play.core.integrity.IntegrityServiceException
 import com.google.android.play.core.integrity.IntegrityTokenRequest
 import com.google.android.play.core.integrity.IntegrityTokenResponse
 import com.google.android.play.core.integrity.model.IntegrityErrorCode
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -25,6 +29,7 @@ import java.security.MessageDigest
  * its code (audit I1 / M6). The server-side verdict ("bad verdict") is
  * covered in [AttestTest].
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class PlayIntegrityAttestServiceTest {
 
     private class FakeIntegrityManager : IntegrityManager {
@@ -123,6 +128,47 @@ class PlayIntegrityAttestServiceTest {
             assertEquals("$code: one request", 1, manager.nonces.size)
             assertEquals("$code", code, (thrown as SalesError.Network).integrityErrorCode)
         }
+    }
+
+    @Test
+    fun `a token request Play never answers times out after 25 s and is not retried`() = runTest {
+        // Fix round 1, I-3: the request runs inside the one-at-a-time turn for
+        // asserted calls, so a hang used to stall every bootstrap, spend and upload.
+        val manager = FakeIntegrityManager().apply { answers += { TaskCompletionSource<IntegrityTokenResponse>().task } }
+
+        val startedAt = currentTime
+        val thrown = runCatching { service(manager).generateAssertion("key-1", hash) }.exceptionOrNull()
+
+        assertEquals(PlayIntegrityAttestService.REQUEST_TIMEOUT_MS, currentTime - startedAt)
+        assertEquals(1, manager.nonces.size)
+        val network = thrown as SalesError.Network
+        assertEquals("a Play Integrity failure without a code of its own", 0, network.integrityErrorCode)
+        assertTrue(network.message!!, network.message!!.contains("timed out"))
+    }
+
+    @Test
+    fun `a hung token request frees the turn for the next asserted call`() = runTest {
+        val manager = FakeIntegrityManager().apply {
+            answers += { TaskCompletionSource<IntegrityTokenResponse>().task } // the first request hangs
+            answers += token("integrity-token-2")
+        }
+        val store = InMemoryTokenStore(initial = "user-jwt").apply { writeAttestKeyId("key-1") }
+        val transport = FakeTransport().apply {
+            responder = { req ->
+                when {
+                    req.url.endsWith("/222222222222") -> HttpTransport.Response(200, """{ "challenge": "Y2hhbGxlbmdl" }""".toByteArray())
+                    req.url.endsWith("/eeeeeeeeeeee") -> HttpTransport.Response(200, """{ "balance": 5, "locked": 0 }""".toByteArray())
+                    else -> null
+                }
+            }
+        }
+        val client = SalesClient(TestFixtures.config(store), transport, attestService = service(manager))
+
+        val first = async { runCatching { client.spendCredits(1, "a") } }
+        val second = async { runCatching { client.spendCredits(1, "b") } }
+
+        assertTrue("the hung one fails", first.await().exceptionOrNull() is SalesError.Network)
+        assertEquals("the queued one goes through", 5, second.await().getOrNull()?.balance)
     }
 
     @Test

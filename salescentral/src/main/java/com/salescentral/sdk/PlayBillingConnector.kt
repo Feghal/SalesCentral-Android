@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
@@ -223,7 +224,7 @@ class PlayBillingConnector internal constructor(
         var complete = true
         for (type in listOf(BillingClient.ProductType.INAPP, BillingClient.ProductType.SUBS)) {
             val result = try {
-                store.queryPurchases(type)
+                queryPurchasesBounded(type)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -326,7 +327,8 @@ class PlayBillingConnector internal constructor(
         val unfetched = mutableMapOf<String, String>()
         suspend fun query(type: String, productIds: List<String>) {
             if (productIds.isEmpty()) return
-            val result = store.queryProductDetails(type, productIds)
+            val result = withPlayTimeout { store.queryProductDetails(type, productIds) }
+                ?: ProductQueryResult(timedOut(), emptyList(), emptyMap())
             if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
                 throw SalesError.Network(
                     "Play product query failed: ${result.billingResult.debugMessage} " +
@@ -549,7 +551,7 @@ class PlayBillingConnector internal constructor(
             listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
         }
         for (type in types) {
-            val result = store.queryPurchases(type)
+            val result = queryPurchasesBounded(type)
             if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
                 throw SalesError.Network(
                     "Play purchase query failed: ${result.billingResult.debugMessage} (${result.billingResult.responseCode})",
@@ -628,6 +630,19 @@ class PlayBillingConnector internal constructor(
 
     /** Serialises upload + finish + ledger writes across purchase(), the listener and the sweep. */
     private val processing = Mutex()
+
+    /** [call] bounded by [PLAY_CALL_TIMEOUT_MS]; null when Play did not answer in time. */
+    private suspend fun <T> withPlayTimeout(call: suspend () -> T): T? = withTimeoutOrNull(PLAY_CALL_TIMEOUT_MS) { call() }
+
+    /** A purchase query bounded by [PLAY_CALL_TIMEOUT_MS]; a timeout reads as SERVICE_TIMEOUT. */
+    private suspend fun queryPurchasesBounded(type: String): PurchasesQueryResult =
+        withPlayTimeout { store.queryPurchases(type) } ?: PurchasesQueryResult(timedOut(), emptyList())
+
+    @Suppress("DEPRECATION")
+    private fun timedOut(): BillingResult = BillingResult.newBuilder()
+        .setResponseCode(BillingClient.BillingResponseCode.SERVICE_TIMEOUT)
+        .setDebugMessage("Play did not answer within ${PLAY_CALL_TIMEOUT_MS / 1000} s")
+        .build()
 
     /** One upload's outcome, per [ReceiptVerdict]. */
     private sealed class Upload {
@@ -766,8 +781,10 @@ class PlayBillingConnector internal constructor(
         if (!consume && (purchase.isAcknowledged || acknowledgedByServer)) return Finish.Done
         var attempt = 0
         while (true) {
-            val result = try {
-                if (consume) store.consume(purchase.purchaseToken) else store.acknowledge(purchase.purchaseToken)
+            val answer = try {
+                withPlayTimeout {
+                    if (consume) store.consume(purchase.purchaseToken) else store.acknowledge(purchase.purchaseToken)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -776,6 +793,9 @@ class PlayBillingConnector internal constructor(
                     .setDebugMessage(e.message ?: e.javaClass.simpleName)
                     .build()
             }
+            // A call Play never answered is not retried here (another 20 s
+            // each); the retry loop tries again later.
+            val result = answer ?: return timedOut().let { Finish.Failed(it.responseCode, it.debugMessage) }
             when (result.responseCode) {
                 BillingClient.BillingResponseCode.OK -> return Finish.Done
                 BillingClient.BillingResponseCode.ITEM_NOT_OWNED -> {
@@ -906,7 +926,7 @@ class PlayBillingConnector internal constructor(
         store.ensureReady()
         val out = mutableListOf<String>()
         for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
-            val result = store.queryPurchases(type)
+            val result = queryPurchasesBounded(type)
             if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) continue
             for (purchase in result.purchases) {
                 if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
@@ -966,6 +986,15 @@ class PlayBillingConnector internal constructor(
 
         fun backoffMs(failures: Int): Long =
             RETRY_BACKOFF_MS[(failures - 1).coerceIn(0, RETRY_BACKOFF_MS.size - 1)]
+
+        /**
+         * How long one Play acknowledge / consume / purchase or product query
+         * may take (fix round 1, I-3). A call Play never answers used to hold
+         * [processing] — and so every purchase's finish, which holds
+         * purchaseMutex — for the life of the process. A timed-out call is
+         * not retried in the call; the retry loop tries again later.
+         */
+        const val PLAY_CALL_TIMEOUT_MS: Long = 20_000
 
         /** In-call retries of a refused acknowledge / consume (3 attempts in all). */
         val FINISH_RETRY_DELAYS_MS: LongArray = longArrayOf(500, 2_000)

@@ -7,6 +7,7 @@ import com.google.android.play.core.integrity.IntegrityTokenRequest
 import com.google.android.play.core.integrity.model.IntegrityErrorCode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -92,8 +93,10 @@ class UnsupportedAttestService : DeviceAttestService {
  * (after 1 s and 3 s); `TOO_MANY_REQUESTS` is not (a daily quota does not
  * clear in seconds — retrying only spends more of it). A failure surfaces as
  * [SalesError.Network] whose message names the code (`play_integrity:
- * TOO_MANY_REQUESTS (-8): …`); the key is never replaced for it (see
- * [AttestKeyInvalidatedException]).
+ * TOO_MANY_REQUESTS (-8): …`, [SalesError.Network.integrityErrorCode]
+ * set); the key is never replaced for it (see [AttestKeyInvalidatedException]).
+ * A request Play never answers is given up after 25 s
+ * ([REQUEST_TIMEOUT_MS]), not retried, and surfaces with code 0.
  */
 class PlayIntegrityAttestService internal constructor(
     private val manager: IntegrityManager,
@@ -137,8 +140,15 @@ class PlayIntegrityAttestService internal constructor(
         }
     }
 
-    /** One classic request. Completes on Play's own thread — no hop through the main thread. */
-    private suspend fun requestOnce(nonce: String): ByteArray = suspendCancellableCoroutine { cont ->
+    /**
+     * One classic request, bounded by [REQUEST_TIMEOUT_MS]. Completes on
+     * Play's own thread — no hop through the main thread.
+     */
+    private suspend fun requestOnce(nonce: String): ByteArray =
+        withTimeoutOrNull(REQUEST_TIMEOUT_MS) { requestUnbounded(nonce) }
+            ?: throw IntegrityFailure(code = null, message = "timed out after ${REQUEST_TIMEOUT_MS / 1000} s")
+
+    private suspend fun requestUnbounded(nonce: String): ByteArray = suspendCancellableCoroutine { cont ->
         manager.requestIntegrityToken(IntegrityTokenRequest.builder().setNonce(nonce).build())
             .addOnCompleteListener(DirectExecutor) { task ->
                 if (task.isSuccessful) {
@@ -176,6 +186,14 @@ class PlayIntegrityAttestService internal constructor(
          * up every other asserted call behind it.
          */
         val TRANSIENT_RETRY_DELAYS_MS: LongArray = longArrayOf(1_000, 3_000)
+
+        /**
+         * How long one classic token request may take (fix round 1, I-3). Google
+         * says classic requests take "a few seconds"; one Play never answers
+         * used to hold the asserted-call turn — every bootstrap, spend and
+         * upload — for the life of the process. Not retried in the call.
+         */
+        const val REQUEST_TIMEOUT_MS: Long = 25_000
 
         fun codeName(code: Int): String = when (code) {
             IntegrityErrorCode.API_NOT_AVAILABLE -> "API_NOT_AVAILABLE"
