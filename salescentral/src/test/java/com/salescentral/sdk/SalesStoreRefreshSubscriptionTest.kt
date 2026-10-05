@@ -110,6 +110,20 @@ class SalesStoreRefreshSubscriptionTest {
     }
 
     @Test
+    fun `a return to the foreground starts the purchase sweep, then re-syncs the subscription`() = runTest {
+        val transport = FakeTransport()
+        val store = bootstrappedStore(transport)
+        var sweeps = 0
+        store.foregroundHook = { sweeps++ }
+
+        transport.enqueue(200, proSubscription)
+        store.sessionTracker.onForeground!!.invoke()
+
+        assertEquals("the facade's hook (PlayBillingConnector.onForeground) ran", 1, sweeps)
+        assertEquals("pro", store.subscription.value?.premium?.tier)
+    }
+
+    @Test
     fun `analyticsOnly short-circuits before any request`() = runTest {
         val transport = FakeTransport()
         val tokenStore = InMemoryTokenStore().apply { writeServerAnalyticsOnly(true) }

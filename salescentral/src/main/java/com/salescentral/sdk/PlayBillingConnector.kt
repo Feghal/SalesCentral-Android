@@ -11,12 +11,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns the Google Play [BillingClient] — the Android analog of the iOS
@@ -29,10 +33,26 @@ import org.json.JSONObject
  *  - drive the purchase dialog and upload the receipt to the backend,
  *  - observe out-of-band purchases (renewals, pending purchases resolving,
  *    purchases made while the app was off) and auto-upload them,
- *  - acknowledge/consume a purchase ONLY after the server accepted it —
+ *  - acknowledge/consume a purchase ONLY after the server APPLIED it —
  *    the analog of iOS finishing a transaction only after upload. An
  *    unacknowledged purchase is auto-refunded by Google after 3 days, so
- *    a purchase the backend never accepted is never silently kept.
+ *    a purchase the backend never applied is never silently kept,
+ *  - retry what did not complete while the app runs (1.4.2): an upload the
+ *    server did not apply, an acknowledgement Play refused. See "Retries".
+ *
+ * ## Retries
+ * Play's own purchase list is the durable queue: a purchase stays listed
+ * until it is acknowledged, consumed or refunded. A sweep walks that list and
+ * handles every purchase still unfinished — on launch (after bootstrap), on
+ * every return to the foreground (Google: "call queryPurchasesAsync() in your
+ * app's onResume()"), when the network returns after a network failure, and on
+ * a backoff timer ([RETRY_BACKOFF_MS]) while the process lives. A
+ * [PurchaseLedger] remembers per purchase what Play cannot: that the server
+ * already applied it (the next attempt only acknowledges — no second upload),
+ * when the next upload is due, and that it was rejected for good (never
+ * uploaded again; Google refunds it). Retries stop when Play's 3-day
+ * acknowledgement window ([ACK_WINDOW_MS]) has passed. The server is
+ * idempotent on the transaction id, so a retry cannot grant twice.
  *
  * Owned by [SalesCentral]; you don't normally construct this directly.
  */
@@ -41,15 +61,26 @@ class PlayBillingConnector internal constructor(
     private val client: SalesClient,
     /** Called after an observed (out-of-band) purchase was applied server-side. */
     internal var onObservedPurchaseApplied: (suspend () -> Unit)? = null,
-    /** Where the observer path and sweeps run. The tests hand in one on their scheduler. */
+    /** Where the observer path, sweeps and retry timers run. The tests hand in one on their scheduler. */
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val ledger: PurchaseLedger = InMemoryPurchaseLedger(),
+    /** Wall clock for the ledger (the tests' virtual time). */
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    /** Watches for the network coming back while a retry waits for it; null = never watch. */
+    private val reconnectMonitorFactory: (() -> ReconnectMonitor)? = null,
 ) {
 
     constructor(
         context: Context,
         client: SalesClient,
         onObservedPurchaseApplied: (suspend () -> Unit)? = null,
-    ) : this(BillingClientPlayStore(context), client, onObservedPurchaseApplied)
+    ) : this(
+        store = BillingClientPlayStore(context),
+        client = client,
+        onObservedPurchaseApplied = onObservedPurchaseApplied,
+        ledger = SharedPrefsPurchaseLedger(context),
+        reconnectMonitorFactory = { NetworkMonitor(context.applicationContext) },
+    )
 
     /**
      * The one in-flight purchase() call awaiting its listener callback.
@@ -80,43 +111,162 @@ class PlayBillingConnector internal constructor(
         store.setPurchasesUpdatedListener { result, purchases -> onPurchasesUpdated(result, purchases) }
     }
 
+    /** Set by [startObserving] (after bootstrap: uploads need a user). Sweeps and timers run only then. */
     @Volatile
     private var observing = false
 
+    @Volatile
+    private var shutDown = false
+
     // ------------------------------------------------------------------
-    // Connection
+    // Observing + the sweep
     // ------------------------------------------------------------------
 
     /**
-     * Start observing out-of-band purchases. Connects and sweeps existing
-     * unacknowledged purchases (the analog of `Transaction.updates`
-     * redelivering unfinished transactions on launch). Idempotent.
+     * Start observing out-of-band purchases: connect and sweep every purchase
+     * Play still lists as unfinished (the analog of `Transaction.updates`
+     * redelivering unfinished transactions on launch), then keep sweeping on
+     * [onForeground], on reconnect and on the retry timer. Idempotent.
      */
     fun startObserving() {
-        if (observing) return
+        if (observing || shutDown) return
         observing = true
+        requestSweep("launch")
+    }
+
+    /**
+     * The app came back to the foreground: sweep again, for purchases that
+     * completed while it was away (a pending payment approved, a purchase on
+     * another surface) and for retries that are due. Wired by [SalesCentral]
+     * to the session tracker's foreground event. A no-op before
+     * [startObserving].
+     */
+    internal fun onForeground() {
+        requestSweep("foreground")
+    }
+
+    /** Stop sweeping, cancel timers and release the Play connection ([SalesCentral.reset]). */
+    internal fun shutdown() {
+        shutDown = true
+        observing = false
+        stopReconnectMonitor()
+        scope.coroutineContext.cancelChildren()
+        store.shutdown()
+    }
+
+    private val sweepRequested = AtomicBoolean(false)
+    private val sweepRunning = AtomicBoolean(false)
+
+    /**
+     * Ask for a sweep. Coalesced: one sweep runs at a time, and requests that
+     * arrive while it runs collapse into one more pass after it.
+     */
+    private fun requestSweep(reason: String) {
+        if (!observing || shutDown) return
+        sweepRequested.set(true)
+        if (!sweepRunning.compareAndSet(false, true)) return
         scope.launch {
             try {
-                store.ensureReady()
-                sweepUnacknowledged()
-            } catch (e: Exception) {
-                SalesLog.warn(SalesLog.Category.OBSERVER, "startObserving: ${e.message}")
-                observing = false
+                while (sweepRequested.getAndSet(false)) {
+                    try {
+                        sweep(reason)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        SalesLog.warn(SalesLog.Category.OBSERVER, "sweep ($reason) failed: ${e.message}")
+                    }
+                }
+            } finally {
+                sweepRunning.set(false)
             }
+            // A request that landed after the loop's last check would otherwise be stranded.
+            if (sweepRequested.get()) requestSweep(reason)
         }
     }
 
-    /** Upload + finish any PURCHASED-but-unacknowledged purchases. */
-    private suspend fun sweepUnacknowledged() {
+    /** Consecutive sweeps that could not reach Play (sets the reconnect timer's backoff). */
+    private var connectFailures = 0
+
+    /** Walk Play's purchase list and handle every purchase still unfinished. */
+    private suspend fun sweep(reason: String) {
+        if (client.analyticsOnly) return
+        try {
+            store.ensureReady()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            connectFailures++
+            SalesLog.warn(SalesLog.Category.OBSERVER, "sweep ($reason): Play unreachable (${e.message}); retrying later")
+            scheduleTimer(nowMs() + backoffMs(connectFailures))
+            return
+        }
+        connectFailures = 0
+        val startedAt = nowMs()
+        prune(startedAt)
+        val listed = mutableSetOf<String>()
+        var complete = true
         for (type in listOf(BillingClient.ProductType.INAPP, BillingClient.ProductType.SUBS)) {
-            val result = store.queryPurchases(type)
-            if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) continue
+            val result = try {
+                store.queryPurchases(type)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (result == null || result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
+                complete = false
+                SalesLog.warn(SalesLog.Category.OBSERVER, "sweep ($reason): $type query failed (${result?.billingResult?.responseCode})")
+                continue
+            }
             for (purchase in result.purchases) {
-                if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED && !purchase.isAcknowledged) {
-                    handleObservedPurchase(purchase)
+                if (purchase.purchaseState != Purchase.PurchaseState.PURCHASED) continue
+                val key = PurchaseLedger.key(purchase.purchaseToken)
+                listed += key
+                processListed(purchase, key)
+            }
+        }
+        if (complete) {
+            // A record whose purchase Play no longer lists (refunded, consumed
+            // elsewhere) has nothing left to do. Records made during this sweep
+            // (purchase() can run alongside it) are kept.
+            processing.withLock {
+                for ((key, record) in ledger.all()) {
+                    if (record.isPending && key !in listed && record.firstSeenAtMs < startedAt) ledger.remove(key)
                 }
             }
         }
+        reschedule()
+    }
+
+    /** One purchase Play lists as PURCHASED: finish, upload or skip it, per its record. */
+    private suspend fun processListed(purchase: Purchase, key: String) {
+        var applied = false
+        processing.withLock {
+            val now = nowMs()
+            if (!needsFinishing(purchase)) {
+                // Finished elsewhere (e.g. acknowledged by the server): nothing to do.
+                ledger.get(key)?.takeIf { it.isPending }?.let { ledger.remove(key) }
+                return@withLock
+            }
+            val record = ledger.get(key)
+                ?: PurchaseRecord(productIdOf(purchase), PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = now)
+                    .also { ledger.put(key, it) }
+            when (record.state) {
+                PurchaseRecord.State.GIVEN_UP, PurchaseRecord.State.FINISHED -> return@withLock
+                PurchaseRecord.State.APPLIED -> {
+                    if (windowPassed(record, now)) return@withLock giveUp(key, record, ACK_WINDOW_PASSED)
+                    // Only Play is left to tell — no server call, no Play
+                    // Integrity token — so every sweep tries, backoff or not.
+                    finishAndRecord(purchase, key, record)
+                }
+                PurchaseRecord.State.NOT_APPLIED -> {
+                    if (windowPassed(record, now)) return@withLock giveUp(key, record, ACK_WINDOW_PASSED)
+                    if (record.retryAtMs > now) return@withLock
+                    applied = uploadAndRecord(purchase, key, record) is Upload.Applied
+                }
+            }
+        }
+        if (applied) onObservedPurchaseApplied?.invoke()
     }
 
     // ------------------------------------------------------------------
@@ -193,9 +343,9 @@ class PlayBillingConnector internal constructor(
      * Throws [SalesError.Network] / [SalesError.InvalidState] for failures
      * BEFORE Play charged anything (connection, product/offer lookup, a
      * non-OK dialog launch), and [SalesError.ReceiptUpload] when Play
-     * completed the purchase but the receipt upload failed — the one
+     * completed the purchase but the server has not applied it — the one
      * failure where the user is already charged; see that error's doc for
-     * how the observer retries it.
+     * how the SDK retries it.
      */
     suspend fun purchase(
         activity: Activity,
@@ -264,17 +414,21 @@ class PlayBillingConnector internal constructor(
     /**
      * Upload one dialog-delivered (or already-owned) purchase and finish it
      * with Play only if the server applied it (audit B2):
-     *  - applied → acknowledged / consumed → [PurchaseResult.Success];
+     *  - applied → acknowledged / consumed → [PurchaseResult.Success] (when
+     *    Play refuses the acknowledgement, the purchase is still applied and
+     *    the retry loop acknowledges it later);
      *  - rejected for good ([ReceiptVerdict.TERMINAL]) → left unacknowledged,
      *    so Google refunds it → [PurchaseResult.NotEntitled];
      *  - not applied yet ([ReceiptVerdict.RETRY]: a failed upload, or the
      *    server's `ok: false` for a reason a retry can fix) → left
-     *    unacknowledged for the observer to re-upload → throws
-     *    [SalesError.ReceiptUpload]. Play has charged the user by now, which
-     *    a caller cannot tell from a pre-dialog Network/Http otherwise. Via
-     *    [applyOwnedPurchase] (ITEM_ALREADY_OWNED) the purchase may already be
-     *    acknowledged: nothing new was charged there — same error class, see
-     *    its KDoc.
+     *    unacknowledged for the retry loop → throws [SalesError.ReceiptUpload].
+     *    Play has charged the user by now, which a caller cannot tell from a
+     *    pre-dialog Network/Http otherwise. Via [applyOwnedPurchase]
+     *    (ITEM_ALREADY_OWNED) the purchase may already be acknowledged:
+     *    nothing new was charged there — same error class, see its KDoc.
+     *
+     * User-initiated, so it uploads now whatever the backoff says; a purchase
+     * already rejected for good is answered from the ledger without an upload.
      */
     private suspend fun finishPurchase(productId: String, purchase: Purchase): PurchaseResult {
         when (purchase.purchaseState) {
@@ -289,11 +443,20 @@ class PlayBillingConnector internal constructor(
             }
         }
         SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — purchased, uploading receipt")
-        // Under [processing], so the observer path never uploads the same
+        val key = PurchaseLedger.key(purchase.purchaseToken)
+        // Under [processing], so the sweep / observer never upload the same
         // purchase at the same time (which would race on the server).
         val upload = processing.withLock {
-            upload(purchase).also { if (it is Upload.Applied) finishWithPlay(purchase) }
+            val record = ledger.get(key)
+                ?: PurchaseRecord(productId, PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = nowMs())
+            val decided = record.lastError
+            if (record.state == PurchaseRecord.State.GIVEN_UP && decided != null && decided in ReceiptVerdict.TERMINAL_ERRORS) {
+                Upload.Terminal(decided)
+            } else {
+                uploadAndRecord(purchase, key, record)
+            }
         }
+        reschedule()
         return when (upload) {
             is Upload.Applied -> {
                 SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — applied ${upload.result.applied.size} receipt(s)")
@@ -304,13 +467,95 @@ class PlayBillingConnector internal constructor(
                 PurchaseResult.NotEntitled(upload.reason)
             }
             is Upload.Retry -> {
-                SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — not applied (${upload.cause.message}); left unacknowledged for a retry")
+                SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — not applied (${upload.cause.message}); left unacknowledged, the SDK retries it")
                 throw SalesError.ReceiptUpload(productId, upload.cause)
             }
         }
     }
 
-    /** Serialises upload + finish across purchase(), the purchase listener and the sweep. */
+    /**
+     * Re-apply an already-owned purchase (ITEM_ALREADY_OWNED path): find it in
+     * Play's list and upload it. A query Play fails is reported as such
+     * ([SalesError.Network]) rather than as "not found".
+     */
+    private suspend fun applyOwnedPurchase(productId: String): PurchaseResult {
+        val catalogType = client.configuredProducts.firstOrNull { it.productId == productId }?.playProductType
+        val types = if (catalogType == BillingClient.ProductType.INAPP) {
+            listOf(BillingClient.ProductType.INAPP, BillingClient.ProductType.SUBS)
+        } else {
+            listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
+        }
+        for (type in types) {
+            val result = store.queryPurchases(type)
+            if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
+                throw SalesError.Network(
+                    "Play purchase query failed: ${result.billingResult.debugMessage} (${result.billingResult.responseCode})",
+                )
+            }
+            val purchase = result.purchases.firstOrNull { productId in it.products }
+            if (purchase != null) return finishPurchase(productId, purchase)
+        }
+        return PurchaseResult.NotEntitled("already_owned_purchase_not_found")
+    }
+
+    // ------------------------------------------------------------------
+    // Observer path (out-of-band purchases)
+    // ------------------------------------------------------------------
+
+    private fun onPurchasesUpdated(result: BillingResult, purchases: List<Purchase>?) {
+        when (result.responseCode) {
+            BillingClient.BillingResponseCode.OK -> {
+                for (purchase in purchases.orEmpty()) {
+                    val awaiter = synchronized(pendingLock) {
+                        val active = activePurchase
+                        if (active != null && purchase.products.any { it in active.productIds }) {
+                            activePurchase = null
+                            active.deferred
+                        } else {
+                            null
+                        }
+                    }
+                    if (awaiter != null) {
+                        awaiter.complete(PurchaseOutcome.Purchased(purchase))
+                    } else if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
+                        // Out-of-band: a pending purchase resolving, or a purchase
+                        // from another surface. Auto-upload like the iOS
+                        // Transaction.updates observer.
+                        scope.launch {
+                            try {
+                                processListed(purchase, PurchaseLedger.key(purchase.purchaseToken))
+                                reschedule()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                SalesLog.warn(SalesLog.Category.OBSERVER, "purchase update failed: ${e.message}")
+                            }
+                        }
+                    }
+                }
+            }
+            // Non-OK responses carry no purchases; there is at most one
+            // dialog in flight (purchaseMutex), so the outcome is its.
+            BillingClient.BillingResponseCode.USER_CANCELED -> completeActive(PurchaseOutcome.Cancelled)
+            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> completeActive(PurchaseOutcome.AlreadyOwned)
+            else -> completeActive(PurchaseOutcome.Failed(result.responseCode, result.debugMessage))
+        }
+    }
+
+    private fun completeActive(outcome: PurchaseOutcome) {
+        val awaiter = synchronized(pendingLock) {
+            val active = activePurchase
+            activePurchase = null
+            active?.deferred
+        }
+        awaiter?.complete(outcome)
+    }
+
+    // ------------------------------------------------------------------
+    // Upload, finish, record
+    // ------------------------------------------------------------------
+
+    /** Serialises upload + finish + ledger writes across purchase(), the listener and the sweep. */
     private val processing = Mutex()
 
     /** One upload's outcome, per [ReceiptVerdict]. */
@@ -339,105 +584,219 @@ class PlayBillingConnector internal constructor(
         }
     }
 
-    /** Re-apply an already-owned purchase (ITEM_ALREADY_OWNED path). */
-    private suspend fun applyOwnedPurchase(productId: String): PurchaseResult {
-        for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
-            val result = store.queryPurchases(type)
-            val purchase = result.purchases.firstOrNull { productId in it.products }
-            if (purchase != null) return finishPurchase(productId, purchase)
-        }
-        return PurchaseResult.NotEntitled("already_owned_purchase_not_found")
-    }
-
-    // ------------------------------------------------------------------
-    // Observer path (out-of-band purchases)
-    // ------------------------------------------------------------------
-
-    private fun onPurchasesUpdated(result: BillingResult, purchases: List<Purchase>?) {
-        when (result.responseCode) {
-            BillingClient.BillingResponseCode.OK -> {
-                for (purchase in purchases.orEmpty()) {
-                    val awaiter = synchronized(pendingLock) {
-                        val active = activePurchase
-                        if (active != null && purchase.products.any { it in active.productIds }) {
-                            activePurchase = null
-                            active.deferred
-                        } else {
-                            null
-                        }
-                    }
-                    if (awaiter != null) {
-                        awaiter.complete(PurchaseOutcome.Purchased(purchase))
-                    } else if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
-                        // Out-of-band: renewal, pending purchase resolving, or a
-                        // purchase from another surface. Auto-upload like the
-                        // iOS Transaction.updates observer.
-                        scope.launch { handleObservedPurchase(purchase) }
-                    }
-                }
+    /**
+     * Upload, then record the outcome — and finish with Play when applied.
+     * Must be called under [processing].
+     */
+    private suspend fun uploadAndRecord(purchase: Purchase, key: String, record: PurchaseRecord): Upload {
+        val upload = upload(purchase)
+        val now = nowMs()
+        when (upload) {
+            is Upload.Applied -> {
+                val applied = record.copy(
+                    state = PurchaseRecord.State.APPLIED,
+                    failures = 0,
+                    retryAtMs = 0,
+                    lastError = null,
+                    waitsForNetwork = false,
+                )
+                ledger.put(key, applied)
+                finishAndRecord(purchase, key, applied)
             }
-            // Non-OK responses carry no purchases; there is at most one
-            // dialog in flight (purchaseMutex), so the outcome is its.
-            BillingClient.BillingResponseCode.USER_CANCELED -> completeActive(PurchaseOutcome.Cancelled)
-            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> completeActive(PurchaseOutcome.AlreadyOwned)
-            else -> completeActive(PurchaseOutcome.Failed(result.responseCode, result.debugMessage))
+            is Upload.Terminal -> giveUp(key, record, upload.reason)
+            is Upload.Retry -> {
+                val failures = record.failures + 1
+                ledger.put(
+                    key,
+                    record.copy(
+                        state = PurchaseRecord.State.NOT_APPLIED,
+                        failures = failures,
+                        retryAtMs = now + backoffMs(failures),
+                        lastError = upload.cause.code ?: upload.cause.javaClass.simpleName,
+                        waitsForNetwork = upload.cause.isNetworkFailure(),
+                    ),
+                )
+                SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${record.productId} not applied (${upload.cause.message}); retry #$failures in ${backoffMs(failures) / 1000}s")
+            }
+        }
+        return upload
+    }
+
+    /** Acknowledge / consume [purchase] (the server applied it) and record the outcome. Under [processing]. */
+    private suspend fun finishAndRecord(purchase: Purchase, key: String, record: PurchaseRecord) {
+        when (val finished = finishWithPlay(purchase)) {
+            is Finish.Done -> ledger.put(key, record.copy(state = PurchaseRecord.State.FINISHED, lastError = null, waitsForNetwork = false))
+            is Finish.Failed -> {
+                val failures = record.failures + 1
+                ledger.put(
+                    key,
+                    record.copy(
+                        state = PurchaseRecord.State.APPLIED,
+                        failures = failures,
+                        retryAtMs = nowMs() + backoffMs(failures),
+                        lastError = "billing_${finished.code}",
+                        waitsForNetwork = finished.code == BillingClient.BillingResponseCode.NETWORK_ERROR ||
+                            finished.code == BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
+                    ),
+                )
+                SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${record.productId} applied, but Play refused to finish it (${finished.code} ${finished.message}); retrying")
+            }
         }
     }
 
-    private fun completeActive(outcome: PurchaseOutcome) {
-        val awaiter = synchronized(pendingLock) {
-            val active = activePurchase
-            activePurchase = null
-            active?.deferred
-        }
-        awaiter?.complete(outcome)
+    private fun giveUp(key: String, record: PurchaseRecord, reason: String) {
+        ledger.put(
+            key,
+            record.copy(state = PurchaseRecord.State.GIVEN_UP, lastError = reason, retryAtMs = 0, waitsForNetwork = false),
+        )
+        SalesLog.warn(
+            SalesLog.Category.OBSERVER,
+            "purchase ${record.productId} given up ($reason) — left unacknowledged; Google refunds it",
+        )
+    }
+
+    private sealed class Finish {
+        object Done : Finish()
+        class Failed(val code: Int, val message: String) : Finish()
     }
 
     /**
-     * Observer path for one purchase: upload → finish only what the server
-     * applied. Anything else stays unacknowledged, so a redelivery (next
-     * sweep or next launch) retries it — the server is idempotent on the
-     * transaction id — or, for a [ReceiptVerdict.TERMINAL] rejection, Google
-     * refunds it.
+     * Tell Google the purchase was granted: consume consumables and passes
+     * (so they can be repurchased), acknowledge everything else — and check
+     * Play's answer (1.4.2; it used to be dropped). A transient refusal is
+     * retried in the call (Google: simple retries for an in-session action,
+     * developer.android.com/google/play/billing/errors); ITEM_NOT_OWNED means
+     * nothing is left to finish (consumed, refunded or revoked). Only ever
+     * called for a receipt the server APPLIED ([Upload.Applied]).
      */
-    private suspend fun handleObservedPurchase(purchase: Purchase) {
-        val applied = processing.withLock {
-            when (val upload = upload(purchase)) {
-                is Upload.Applied -> {
-                    finishWithPlay(purchase)
-                    true
+    private suspend fun finishWithPlay(purchase: Purchase): Finish {
+        val consume = isConsumedOnPlay(purchase)
+        if (!consume && purchase.isAcknowledged) return Finish.Done
+        var attempt = 0
+        while (true) {
+            val result = try {
+                if (consume) store.consume(purchase.purchaseToken) else store.acknowledge(purchase.purchaseToken)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                BillingResult.newBuilder()
+                    .setResponseCode(BillingClient.BillingResponseCode.ERROR)
+                    .setDebugMessage(e.message ?: e.javaClass.simpleName)
+                    .build()
+            }
+            when (result.responseCode) {
+                BillingClient.BillingResponseCode.OK -> return Finish.Done
+                BillingClient.BillingResponseCode.ITEM_NOT_OWNED -> {
+                    SalesLog.info(SalesLog.Category.OBSERVER, "purchase ${purchase.products}: Play no longer has it to finish (ITEM_NOT_OWNED)")
+                    return Finish.Done
                 }
-                is Upload.Terminal -> {
-                    SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${purchase.products} rejected for good (${upload.reason}); left unacknowledged so Google refunds it")
-                    false
+                in RETRIABLE_FINISH_CODES -> if (attempt < FINISH_RETRY_DELAYS_MS.size) {
+                    delay(FINISH_RETRY_DELAYS_MS[attempt++])
+                } else {
+                    return Finish.Failed(result.responseCode, result.debugMessage)
                 }
-                is Upload.Retry -> {
-                    SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${purchase.products} not applied (${upload.cause.message}); left unacknowledged for a retry")
-                    false
-                }
+                else -> return Finish.Failed(result.responseCode, result.debugMessage)
             }
         }
-        if (applied) onObservedPurchaseApplied?.invoke()
     }
 
-    /**
-     * Tell Google the purchase was granted: consume consumables (so they
-     * can be repurchased), acknowledge everything else. Only ever called for
-     * a receipt the server APPLIED ([Upload.Applied]).
-     */
-    private suspend fun finishWithPlay(purchase: Purchase) {
+    /** Consumables and passes are consumed — and so stay unfinished until consumed, even once acknowledged. */
+    private fun isConsumedOnPlay(purchase: Purchase): Boolean {
         val catalog = client.configuredProducts.associateBy { it.productId }
-        val isConsumable = purchase.products.any { catalog[it]?.isConsumedOnPlay == true }
-        try {
-            if (isConsumable) {
-                store.consume(purchase.purchaseToken)
-            } else if (!purchase.isAcknowledged) {
-                store.acknowledge(purchase.purchaseToken)
+        return purchase.products.any { catalog[it]?.isConsumedOnPlay == true }
+    }
+
+    /**
+     * Still needs acknowledging or consuming. A consumable Play lists as
+     * acknowledged (by the server's backstop acknowledge, say) still needs
+     * its consume, or the same pack can never be bought again.
+     */
+    private fun needsFinishing(purchase: Purchase): Boolean =
+        !purchase.isAcknowledged || isConsumedOnPlay(purchase)
+
+    private fun productIdOf(purchase: Purchase): String = purchase.products.firstOrNull() ?: ""
+
+    private fun windowPassed(record: PurchaseRecord, now: Long): Boolean =
+        now >= record.firstSeenAtMs + ACK_WINDOW_MS
+
+    /** Drop records old enough that Play has long refunded or settled their purchase. */
+    private suspend fun prune(now: Long) {
+        processing.withLock {
+            for ((key, record) in ledger.all()) {
+                if (now - record.firstSeenAtMs > ACK_WINDOW_MS + PRUNE_GRACE_MS) ledger.remove(key)
             }
-        } catch (e: Exception) {
-            // Non-fatal: the sweep on next launch acknowledges it (the server
-            // already recorded the receipt; re-upload is idempotent).
-            SalesLog.warn(SalesLog.Category.OBSERVER, "acknowledge/consume failed: ${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Timer + reconnect monitor
+    // ------------------------------------------------------------------
+
+    private val timerLock = Any()
+    private var timerJob: Job? = null
+    private var timerAtMs: Long = Long.MAX_VALUE
+
+    /**
+     * Point the retry timer at the earliest due record (its backoff, capped at
+     * its window end so the give-up happens on time) and watch the network
+     * while a record waits for it.
+     */
+    private fun reschedule() {
+        if (!observing || shutDown) return
+        val pending = ledger.all().values.filter { it.isPending }
+        val next = pending.minOfOrNull { minOf(it.retryAtMs, it.firstSeenAtMs + ACK_WINDOW_MS) }
+        synchronized(timerLock) {
+            timerJob?.cancel()
+            timerJob = null
+            timerAtMs = Long.MAX_VALUE
+        }
+        if (next != null) scheduleTimer(next)
+        if (pending.any { it.waitsForNetwork }) startReconnectMonitor() else stopReconnectMonitor()
+    }
+
+    /** Sweep at [atMs] (earlier than any timer already set wins). */
+    private fun scheduleTimer(atMs: Long) {
+        if (!observing || shutDown) return
+        synchronized(timerLock) {
+            if (timerJob?.isActive == true && timerAtMs <= atMs) return
+            timerJob?.cancel()
+            timerAtMs = atMs
+            timerJob = scope.launch {
+                delay(maxOf(0L, atMs - nowMs()))
+                synchronized(timerLock) { timerAtMs = Long.MAX_VALUE }
+                requestSweep("timer")
+            }
+        }
+    }
+
+    private val monitorLock = Any()
+    private var reconnectMonitor: ReconnectMonitor? = null
+
+    private fun startReconnectMonitor() {
+        val factory = reconnectMonitorFactory ?: return
+        val monitor = synchronized(monitorLock) {
+            if (reconnectMonitor != null || shutDown) return
+            factory().also { reconnectMonitor = it }
+        }
+        monitor.onReconnect = { onReconnect() }
+        monitor.start()
+    }
+
+    private fun stopReconnectMonitor() {
+        val monitor = synchronized(monitorLock) { reconnectMonitor.also { reconnectMonitor = null } } ?: return
+        monitor.stop()
+    }
+
+    /** The network is back: what failed on the network is due now, backoff or not. */
+    private fun onReconnect() {
+        if (!observing || shutDown) return
+        scope.launch {
+            processing.withLock {
+                for ((key, record) in ledger.all()) {
+                    if (record.isPending && record.waitsForNetwork) ledger.put(key, record.copy(retryAtMs = 0))
+                }
+            }
+            requestSweep("reconnect")
         }
     }
 
@@ -484,4 +843,51 @@ class PlayBillingConnector internal constructor(
         put("originalJson", purchase.originalJson)
         put("signature", purchase.signature)
     }.toString()
+
+    internal companion object {
+        /**
+         * Google refunds and revokes a purchase nobody acknowledged within
+         * three days of it becoming PURCHASED
+         * (developer.android.com/google/play/billing/integrate, "Notify Google
+         * the purchase was processed"). Retries stop there.
+         */
+        const val ACK_WINDOW_MS: Long = 3L * 24 * 60 * 60 * 1000
+
+        /** Records live a day past the window, then are pruned. */
+        const val PRUNE_GRACE_MS: Long = 24L * 60 * 60 * 1000
+
+        /** The record's reason once the window has passed. */
+        const val ACK_WINDOW_PASSED = "acknowledgement_window_passed"
+
+        /**
+         * Waits between attempts on one purchase: after the 1st failure 30 s,
+         * then 2 min, 10 min, 30 min, 1 h, then every 2 h. Every upload is an
+         * asserted call — one Play Integrity token — so a purchase the server
+         * keeps refusing costs at most ~40 over the 3-day window, and only
+         * while the app runs. A network failure skips the wait when the
+         * network returns.
+         */
+        val RETRY_BACKOFF_MS: LongArray = longArrayOf(
+            30_000, 120_000, 600_000, 1_800_000, 3_600_000, 7_200_000,
+        )
+
+        fun backoffMs(failures: Int): Long =
+            RETRY_BACKOFF_MS[(failures - 1).coerceIn(0, RETRY_BACKOFF_MS.size - 1)]
+
+        /** In-call retries of a refused acknowledge / consume (3 attempts in all). */
+        val FINISH_RETRY_DELAYS_MS: LongArray = longArrayOf(500, 2_000)
+
+        /** Play's transient answers (developer.android.com/google/play/billing/errors, "Retriable BillingResult responses"). */
+        @Suppress("DEPRECATION")
+        val RETRIABLE_FINISH_CODES: Set<Int> = setOf(
+            BillingClient.BillingResponseCode.SERVICE_DISCONNECTED,
+            BillingClient.BillingResponseCode.SERVICE_TIMEOUT,
+            BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
+            BillingClient.BillingResponseCode.ERROR,
+            BillingClient.BillingResponseCode.NETWORK_ERROR,
+        )
+    }
 }
+
+/** A transport failure (offline, DNS, TLS) — worth retrying the moment the network returns. */
+private fun SalesError.isNetworkFailure(): Boolean = this is SalesError.Network

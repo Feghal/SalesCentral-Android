@@ -191,6 +191,9 @@ object SalesCentral {
             client.receiptsProvider = { billing.queryCurrentReceipts() }
             val store = SalesStore(client)
             billing.onObservedPurchaseApplied = { store.refreshSubscription() }
+            // Every return to the foreground re-sweeps Play's purchases: ones
+            // that completed while the app was away, and retries that are due.
+            store.foregroundHook = { billing.onForeground() }
             _client = client
             _billing = billing
             _store = store
@@ -209,6 +212,9 @@ object SalesCentral {
             _reconnectMonitor?.stop()
             _reconnectMonitor = null
             _client?.shutdownOutbox()
+            // Stop its sweeps, retry timer and network watch, and release its
+            // Play connection: a later configure() builds a new connector.
+            _billing?.shutdown()
             _client = null
             _store = null
             _billing = null

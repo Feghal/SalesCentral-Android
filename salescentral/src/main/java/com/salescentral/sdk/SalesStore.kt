@@ -47,6 +47,16 @@ class SalesStore(val client: SalesClient) {
     internal val sessionTracker = SessionTracker(client)
 
     /**
+     * Also run on every return to the foreground, ahead of the subscription
+     * re-sync (only once [bootstrap] wired the foreground event, and never in
+     * analytics-only mode). [SalesCentral] points it at the Play purchase
+     * sweep, which picks up purchases that completed while the app was away
+     * and retries the ones still unfinished (1.4.2). Must not block: the
+     * sweep runs on its own coroutine.
+     */
+    internal var foregroundHook: (() -> Unit)? = null
+
+    /**
      * True once a user has actually been established (a successful bootstrap).
      * Stays false after an offline failure so [ensureBootstrapped] retries.
      */
@@ -94,8 +104,12 @@ class SalesStore(val client: SalesClient) {
                     null
                 }
                 // Re-sync subscription/premium from the server whenever the app
-                // returns to the foreground (catches renewals / refunds on resume).
-                sessionTracker.onForeground = { refreshSubscription() }
+                // returns to the foreground (catches renewals / refunds on resume),
+                // after kicking off the Play purchase sweep (see foregroundHook).
+                sessionTracker.onForeground = {
+                    foregroundHook?.invoke()
+                    refreshSubscription()
+                }
             }
             sessionTracker.start()
         } catch (e: SalesError) {

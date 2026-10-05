@@ -37,11 +37,18 @@ internal class FakePlayStore : PlayStore {
     /** Response code for [queryPurchases], per product type (default OK). */
     val purchasesQueryCode: MutableMap<String, Int> = mutableMapOf()
 
+    /**
+     * When true, Play's purchase list does not reflect an acknowledge / consume
+     * right away (Play's cache can lag; Google's own error-handling guide
+     * names a stale cache for ITEM_ALREADY_OWNED / ITEM_NOT_OWNED).
+     */
+    var staleCache = false
+
     /** Scripted acknowledge / consume answers, consumed in order; OK once exhausted. */
     val acknowledgeAnswers: ArrayDeque<Int> = ArrayDeque()
     val consumeAnswers: ArrayDeque<Int> = ArrayDeque()
 
-    /** Product-details answers: type → (found ids are reported by [ProductQueryResult.products], always empty here). */
+    /** Every product-details query, as (Play product type, ids); the fake finds no product (ProductDetails cannot be built off-device). */
     val productQueries: MutableList<Pair<String, List<String>>> = Collections.synchronizedList(mutableListOf())
     var productQueryCode: Int = BillingClient.BillingResponseCode.OK
     var unfetched: Map<String, String> = emptyMap()
@@ -76,14 +83,14 @@ internal class FakePlayStore : PlayStore {
     override suspend fun acknowledge(purchaseToken: String): BillingResult {
         calls += "acknowledge:$purchaseToken"
         val code = synchronized(acknowledgeAnswers) { acknowledgeAnswers.removeFirstOrNull() } ?: BillingClient.BillingResponseCode.OK
-        if (code == BillingClient.BillingResponseCode.OK) markAcknowledged(purchaseToken)
+        if (code == BillingClient.BillingResponseCode.OK && !staleCache) markAcknowledged(purchaseToken)
         return result(code)
     }
 
     override suspend fun consume(purchaseToken: String): BillingResult {
         calls += "consume:$purchaseToken"
         val code = synchronized(consumeAnswers) { consumeAnswers.removeFirstOrNull() } ?: BillingClient.BillingResponseCode.OK
-        if (code == BillingClient.BillingResponseCode.OK) {
+        if (code == BillingClient.BillingResponseCode.OK && !staleCache) {
             // A consumed one-time product leaves Play's list (and can be bought again).
             synchronized(owned) { owned.values.forEach { list -> list.removeAll { it.purchaseToken == purchaseToken } } }
         }

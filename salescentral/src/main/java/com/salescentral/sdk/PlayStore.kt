@@ -11,6 +11,7 @@ import com.android.billingclient.api.ConsumeParams
 import com.android.billingclient.api.PendingPurchasesParams
 import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
+import com.android.billingclient.api.PurchasesUpdatedListener
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
 import com.android.billingclient.api.UnfetchedProduct
@@ -22,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The Google Play Billing operations [PlayBillingConnector] needs, behind a
@@ -83,22 +85,41 @@ internal class PurchasesQueryResult(
     val purchases: List<Purchase>,
 )
 
-/** The production [PlayStore]: one [BillingClient] for the process. */
-internal class BillingClientPlayStore(context: Context) : PlayStore {
+/**
+ * The production [PlayStore]: one [BillingClient] for the process, built by
+ * [billingClientFactory] (the real builder below; the JVM tests hand in a
+ * fake `BillingClient` subclass to drive the connection logic).
+ */
+internal class BillingClientPlayStore internal constructor(
+    billingClientFactory: (PurchasesUpdatedListener) -> BillingClient,
+    /** How long [ensureReady] waits for Play to answer a connection attempt. */
+    private val connectTimeoutMs: Long = CONNECT_TIMEOUT_MS,
+) : PlayStore {
+
+    constructor(context: Context) : this({ listener ->
+        BillingClient.newBuilder(context.applicationContext)
+            .setListener(listener)
+            // Play Billing 7 replaced the no-arg enablePendingPurchases() (removed in 8.0) with
+            // this params form; enableOneTimeProducts() alone is Google's documented functional
+            // equivalent of the old call, so pending-purchase behaviour is unchanged: one-time
+            // products may go PENDING (the purchase returns PurchaseResult.Pending, the
+            // observer uploads them once they resolve). Prepaid-plan pending transactions are
+            // deliberately NOT opted into — that would be a behaviour change, not a migration.
+            .enablePendingPurchases(PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
+            // Play Billing 8+: re-establish a dropped connection inside the next API call
+            // instead of failing it with SERVICE_DISCONNECTED — Google "strongly recommends"
+            // it (developer.android.com/google/play/billing/integrate, "Automatically
+            // re-establish a connection"). With it on, onBillingServiceDisconnected must not
+            // call startConnection() itself.
+            .enableAutoServiceReconnection()
+            .build()
+    })
 
     @Volatile
     private var purchasesUpdated: ((BillingResult, List<Purchase>?) -> Unit)? = null
 
-    private val billingClient: BillingClient = BillingClient.newBuilder(context.applicationContext)
-        .setListener { result, purchases -> purchasesUpdated?.invoke(result, purchases) }
-        // Play Billing 7 replaced the no-arg enablePendingPurchases() (removed in 8.0) with
-        // this params form; enableOneTimeProducts() alone is Google's documented functional
-        // equivalent of the old call, so pending-purchase behaviour is unchanged: one-time
-        // products may go PENDING (the purchase returns PurchaseResult.Pending, the
-        // observer uploads them once they resolve). Prepaid-plan pending transactions are
-        // deliberately NOT opted into — that would be a behaviour change, not a migration.
-        .enablePendingPurchases(PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
-        .build()
+    private val billingClient: BillingClient =
+        billingClientFactory { result, purchases -> purchasesUpdated?.invoke(result, purchases) }
 
     private val connectMutex = Mutex()
 
@@ -106,6 +127,13 @@ internal class BillingClientPlayStore(context: Context) : PlayStore {
         purchasesUpdated = listener
     }
 
+    /**
+     * Connect once; afterwards automatic service reconnection keeps the
+     * connection up. Never hangs (audit M1): Play dropping the service before
+     * setup finished, or not answering within [connectTimeoutMs], ends the
+     * attempt with [SalesError.Network] — it used to wait forever while
+     * holding the connection lock, and every purchase / product load behind it.
+     */
     override suspend fun ensureReady() {
         if (billingClient.isReady) return
         connectMutex.withLock {
@@ -117,11 +145,20 @@ internal class BillingClientPlayStore(context: Context) : PlayStore {
                 }
 
                 override fun onBillingServiceDisconnected() {
-                    // Reconnection happens lazily on the next ensureReady().
+                    // After setup: automatic service reconnection restores the
+                    // connection on the next call (Google: implement as a no-op).
+                    // Before setup finished: this attempt is over.
                     SalesLog.debug(SalesLog.Category.OBSERVER, "billing service disconnected")
+                    deferred.complete(
+                        BillingResult.newBuilder()
+                            .setResponseCode(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED)
+                            .setDebugMessage("service disconnected before setup finished")
+                            .build(),
+                    )
                 }
             })
-            val result = deferred.await()
+            val result = withTimeoutOrNull(connectTimeoutMs) { deferred.await() }
+                ?: throw SalesError.Network("Play Billing connection timed out after ${connectTimeoutMs / 1000}s")
             if (result.responseCode != BillingClient.BillingResponseCode.OK) {
                 throw SalesError.Network("Play Billing connection failed: ${result.debugMessage} (${result.responseCode})")
             }
@@ -211,5 +248,9 @@ internal class BillingClientPlayStore(context: Context) : PlayStore {
             billingClient.endConnection()
         } catch (_: Exception) {
         }
+    }
+
+    internal companion object {
+        const val CONNECT_TIMEOUT_MS: Long = 15_000
     }
 }

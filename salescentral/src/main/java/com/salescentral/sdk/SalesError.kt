@@ -41,24 +41,25 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
      * [SalesCentral.purchase] in place of the raw failure because the money
      * state is specific and unlike any other purchase error: the user IS
      * charged, the server has NOT applied the purchase, and the SDK left it
-     * unacknowledged so the purchase observer re-uploads it — on the next process
-     * launch (`SalesCentral.start` → `PlayBillingConnector.startObserving` →
-     * `sweepUnacknowledged`, which runs once per process after bootstrap;
-     * returning to the foreground does not re-sweep), earlier only if Play
-     * redelivers the purchase to `PurchasesUpdatedListener` in the same
-     * session or the app re-buys the same product (`ITEM_ALREADY_OWNED`
-     * re-applies it). The server is idempotent on transaction id, so the
-     * retry cannot double-apply, and Play auto-refunds a purchase that stays
-     * unacknowledged for ≈3 days, so nothing is silently kept. [code] and
-     * [isClientError] read through to [cause].
+     * unacknowledged and re-uploads it while the app runs (1.4.2): on every
+     * return to the foreground once its backoff has passed (30 s, then 2 min,
+     * 10 min, 30 min, 1 h, then every 2 h), as soon as the network returns
+     * after a network failure, on a timer while the process lives, and at the
+     * next launch — and at once when the app re-buys the same product
+     * (`ITEM_ALREADY_OWNED` re-applies it). The retry state survives process
+     * death. The server is idempotent on transaction id, so a retry cannot
+     * double-apply. Retries stop when Play's 3-day acknowledgement window has
+     * passed: Play then refunds the still-unacknowledged purchase, so nothing
+     * is silently kept. [code] and [isClientError] read through to [cause].
      *
      * One precision: `finishPurchase` is also reached through
      * `applyOwnedPurchase` (an `ITEM_ALREADY_OWNED` re-buy), where the
      * purchase may already be acknowledged and uploaded. On that path nothing
-     * new was charged, and an already-acknowledged purchase is not picked up
-     * by `sweepUnacknowledged` — the entitlement is what bootstrap / restore
-     * reflect instead. The error class is the same; only the "you are charged
-     * and it will be re-uploaded" reading is specific to a fresh purchase.
+     * new was charged, and the retry loop leaves an acknowledged purchase
+     * alone (only a consumable is still consumed) — the entitlement is what
+     * bootstrap / restore reflect instead. The error class is the same; only
+     * the "you are charged and it will be re-uploaded" reading is specific to
+     * a fresh purchase.
      */
     class ReceiptUpload(val productId: String, override val cause: SalesError) :
         SalesError("Receipt upload failed for $productId: ${cause.message}", cause)
