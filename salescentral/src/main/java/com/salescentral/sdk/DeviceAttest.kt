@@ -85,7 +85,18 @@ class UnsupportedAttestService : DeviceAttestService {
  * are fresh integrity tokens whose `nonce` is the base64url-encoded
  * clientDataHash — which binds each token to the exact challenge + request
  * body, the same recipe App Attest uses. The server decodes tokens with
- * Google's Play Integrity API and checks the verdicts + nonce.
+ * Google's Play Integrity API (or locally, with the app's response keys) and
+ * checks the verdicts + nonce.
+ *
+ * Since 1.5.0 a token is minted only when the server asks for one: a 1.5
+ * server trusts a verified device for a while (24 h by default), so most
+ * asserted calls go out with the key alone and a typical active device needs
+ * about one token a day ([SalesClient]'s trust-first calls). Classic, not
+ * standard, requests on purpose: Google meters classic requests and standard
+ * *preparations* against the same daily token quota, and standard tokens can
+ * only be decoded on Google's servers (a second quota) — with a token a day,
+ * classic plus local decryption is the cheapest
+ * (developer.android.com/google/play/integrity/setup, "Daily quota").
  *
  * A transient Play Integrity error (`NETWORK_ERROR`, `GOOGLE_SERVER_UNAVAILABLE`,
  * `CLIENT_TRANSIENT_ERROR`, `INTERNAL_ERROR` — Google's "retry" codes,

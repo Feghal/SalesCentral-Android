@@ -50,6 +50,19 @@ interface TokenStore {
      */
     fun readServerAnalyticsOnly(): Boolean? = null
     fun writeServerAnalyticsOnly(value: Boolean) {}
+
+    /**
+     * The Play Integrity protocol the server last advertised in an attest
+     * challenge (SDK 1.5.0): how many seconds it trusts a verified device
+     * (`0` = it wants a token on every asserted call), or `null` = never
+     * advertised (a server older than 1.5 — one token per call, as in 1.4.x).
+     * Server configuration, not identity: [clear], [clearClientId] and
+     * [clearAttestKeyId] leave it alone. Default: never cached, so a custom
+     * store only loses it across launches (the first asserted call after a
+     * launch then carries a token and re-learns it).
+     */
+    fun readServerIntegrityTrust(): Int? = null
+    fun writeServerIntegrityTrust(seconds: Int?) {}
 }
 
 /**
@@ -72,6 +85,7 @@ class SharedPrefsTokenStore(
         const val KEY_CLIENT_ID = "client_id"
         const val KEY_ATTEST_KEY_ID = "attest_key_id"
         const val KEY_SERVER_ANALYTICS_ONLY = "server_analytics_only"
+        const val KEY_SERVER_INTEGRITY_TRUST = "server_integrity_trust_seconds"
     }
 
     override fun read(): String? = prefs.getString(KEY_TOKEN, null)
@@ -89,6 +103,14 @@ class SharedPrefsTokenStore(
     override fun readServerAnalyticsOnly(): Boolean? =
         if (prefs.contains(KEY_SERVER_ANALYTICS_ONLY)) prefs.getBoolean(KEY_SERVER_ANALYTICS_ONLY, false) else null
     override fun writeServerAnalyticsOnly(value: Boolean) { prefs.edit().putBoolean(KEY_SERVER_ANALYTICS_ONLY, value).apply() }
+
+    override fun readServerIntegrityTrust(): Int? =
+        if (prefs.contains(KEY_SERVER_INTEGRITY_TRUST)) prefs.getInt(KEY_SERVER_INTEGRITY_TRUST, 0) else null
+    override fun writeServerIntegrityTrust(seconds: Int?) {
+        prefs.edit().apply {
+            if (seconds == null) remove(KEY_SERVER_INTEGRITY_TRUST) else putInt(KEY_SERVER_INTEGRITY_TRUST, seconds)
+        }.apply()
+    }
 }
 
 /** In-memory store — useful for unit tests. */
@@ -98,6 +120,7 @@ class InMemoryTokenStore(initial: String? = null) : TokenStore {
     private var clientId: String? = null
     private var attestKeyId: String? = null
     private var serverAnalyticsOnly: Boolean? = null
+    private var serverIntegrityTrust: Int? = null
 
     override fun read(): String? = synchronized(lock) { token }
     override fun write(token: String) = synchronized(lock) { this.token = token }
@@ -113,4 +136,7 @@ class InMemoryTokenStore(initial: String? = null) : TokenStore {
 
     override fun readServerAnalyticsOnly(): Boolean? = synchronized(lock) { serverAnalyticsOnly }
     override fun writeServerAnalyticsOnly(value: Boolean) = synchronized(lock) { serverAnalyticsOnly = value }
+
+    override fun readServerIntegrityTrust(): Int? = synchronized(lock) { serverIntegrityTrust }
+    override fun writeServerIntegrityTrust(seconds: Int?) = synchronized(lock) { serverIntegrityTrust = seconds }
 }
