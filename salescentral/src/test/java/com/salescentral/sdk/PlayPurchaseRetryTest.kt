@@ -438,6 +438,51 @@ class PlayPurchaseRetryTest {
     }
 
     @Test
+    fun `a sweep that cannot list Play's purchases backs off instead of spinning`() = rigTest { rig ->
+        rig.bootstrap()
+        // A due retry from an earlier run, and Play failing to list subscriptions.
+        rig.ledger.put(
+            PurchaseLedger.key("tok-1"),
+            PurchaseRecord(weekly, PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = 0, failures = 1, retryAtMs = 0),
+        )
+        rig.play.own(ProductType.SUBS, FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true))
+        rig.play.purchasesQueryCode[ProductType.SUBS] = BillingResponseCode.SERVICE_UNAVAILABLE
+
+        rig.connector.startObserving()
+        advanceTimeBy(60_000)
+        runCurrent()
+
+        val sweeps = rig.play.calls.count { it == "queryPurchases:subs" }
+        assertTrue("one sweep, then one retry after the backoff — not a tight loop ($sweeps)", sweeps in 1..2)
+
+        // Play recovers: the next sweep goes through and the purchase is applied.
+        rig.play.purchasesQueryCode.remove(ProductType.SUBS)
+        rig.transport.enqueue(200, applied(weekly, "tok-1"))
+        rig.connector.onForeground()
+        runCurrent()
+        assertEquals(listOf("acknowledge:tok-1"), rig.play.acknowledgeCalls())
+    }
+
+    @Test
+    fun `Play unreachable at launch is tried again after the backoff, pending record or not`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.play.own(ProductType.SUBS, FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true))
+        var connects = 0
+        rig.play.ready = { if (connects++ == 0) throw SalesError.Network("Play Billing connection timed out") }
+        rig.transport.enqueue(200, applied(weekly, "tok-1"))
+
+        rig.connector.startObserving()
+        runCurrent()
+        assertEquals(0, rig.uploads().size)
+
+        advanceTimeBy(PlayBillingConnector.RETRY_BACKOFF_MS[0] + 1)
+        runCurrent()
+
+        assertEquals(1, rig.uploads().size)
+        assertEquals(listOf("acknowledge:tok-1"), rig.play.acknowledgeCalls())
+    }
+
+    @Test
     fun `shutdown stops the retries`() = rigTest { rig ->
         rig.bootstrap()
         startObserving(rig)

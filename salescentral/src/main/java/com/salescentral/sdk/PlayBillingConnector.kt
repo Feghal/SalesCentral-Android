@@ -184,8 +184,16 @@ class PlayBillingConnector internal constructor(
         }
     }
 
-    /** Consecutive sweeps that could not reach Play (sets the reconnect timer's backoff). */
-    private var connectFailures = 0
+    /**
+     * Consecutive sweeps that could not reach Play or list all of its
+     * purchases. Sets [notBeforeMs]: until then the timer does not sweep
+     * again, however due a record is — a record whose purchase Play could not
+     * list stays due, and re-sweeping at once would spin.
+     */
+    private var sweepFailures = 0
+
+    @Volatile
+    private var notBeforeMs = 0L
 
     /** Walk Play's purchase list and handle every purchase still unfinished. */
     private suspend fun sweep(reason: String) {
@@ -195,12 +203,10 @@ class PlayBillingConnector internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            connectFailures++
             SalesLog.warn(SalesLog.Category.OBSERVER, "sweep ($reason): Play unreachable (${e.message}); retrying later")
-            scheduleTimer(nowMs() + backoffMs(connectFailures))
+            sweepFailed()
             return
         }
-        connectFailures = 0
         val startedAt = nowMs()
         prune(startedAt)
         val listed = mutableSetOf<String>()
@@ -225,17 +231,33 @@ class PlayBillingConnector internal constructor(
                 processListed(purchase, key)
             }
         }
-        if (complete) {
-            // A record whose purchase Play no longer lists (refunded, consumed
-            // elsewhere) has nothing left to do. Records made during this sweep
-            // (purchase() can run alongside it) are kept.
-            processing.withLock {
-                for ((key, record) in ledger.all()) {
-                    if (record.isPending && key !in listed && record.firstSeenAtMs < startedAt) ledger.remove(key)
-                }
+        if (!complete) {
+            sweepFailed()
+            return
+        }
+        // A record whose purchase Play no longer lists (refunded, consumed
+        // elsewhere) has nothing left to do. Records made during this sweep
+        // (purchase() can run alongside it) are kept.
+        processing.withLock {
+            for ((key, record) in ledger.all()) {
+                if (record.isPending && key !in listed && record.firstSeenAtMs < startedAt) ledger.remove(key)
             }
         }
+        sweepFailures = 0
+        notBeforeMs = 0
         reschedule()
+    }
+
+    /**
+     * Play could not be reached or could not list everything: sweep again
+     * after the backoff — not before, however due a record is — even with no
+     * record pending (Play's list may hold purchases the ledger never saw).
+     */
+    private fun sweepFailed() {
+        sweepFailures++
+        notBeforeMs = nowMs() + backoffMs(sweepFailures)
+        reschedule()
+        scheduleTimer(notBeforeMs)
     }
 
     /** One purchase Play lists as PURCHASED: finish, upload or skip it, per its record. */
@@ -762,13 +784,14 @@ class PlayBillingConnector internal constructor(
 
     /**
      * Point the retry timer at the earliest due record (its backoff, capped at
-     * its window end so the give-up happens on time) and watch the network
-     * while a record waits for it.
+     * its window end so the give-up happens on time; never before
+     * [notBeforeMs]) and watch the network while a record waits for it.
      */
     private fun reschedule() {
         if (!observing || shutDown) return
         val pending = ledger.all().values.filter { it.isPending }
         val next = pending.minOfOrNull { minOf(it.retryAtMs, it.firstSeenAtMs + ACK_WINDOW_MS) }
+            ?.let { maxOf(it, notBeforeMs) }
         synchronized(timerLock) {
             timerJob?.cancel()
             timerJob = null
