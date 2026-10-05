@@ -163,67 +163,6 @@ class SalesClient(
     internal var receiptsProvider: (suspend () -> List<String>)? = null
 
     // ------------------------------------------------------------------
-    // Purchase claim bookkeeping
-    // ------------------------------------------------------------------
-
-    // Transaction ids already claimed for upload, so the explicit purchase()
-    // upload and the Play purchase observer don't both send the SAME one.
-    // The Set backs the O(1) membership test; the list preserves insertion
-    // order so we can prune the OLDEST entries (not blow away everything)
-    // when we hit the cap.
-    private val claimedTransactionIds = mutableSetOf<String>()
-    private val claimedTransactionOrder = ArrayDeque<String>()
-    private val claimedTransactionCap = 512
-
-    /**
-     * Claim a transaction id for upload. Returns true if it's newly claimed
-     * (caller should upload), false if it was already claimed (caller should
-     * skip — someone else is handling it). Bounded so it can't grow forever:
-     * when over the cap we drop only the oldest entries, keeping recent ids
-     * (a blanket wipe would make old txns re-claimable and re-uploadable).
-     */
-    internal fun claimTransaction(id: String): Boolean = synchronized(lock) {
-        if (!claimedTransactionIds.add(id)) return false
-        claimedTransactionOrder.addLast(id)
-        while (claimedTransactionOrder.size > claimedTransactionCap) {
-            claimedTransactionIds.remove(claimedTransactionOrder.removeFirst())
-        }
-        true
-    }
-
-    /**
-     * Release a previously-claimed transaction id so it can be re-claimed and
-     * re-uploaded. Call this when an upload attempt fails: otherwise the id
-     * stays claimed for the process lifetime and the purchase observer (the
-     * retry path) skips it forever, stranding a paid transaction until the
-     * next cold launch.
-     */
-    internal fun unclaimTransaction(id: String) {
-        synchronized(lock) {
-            if (claimedTransactionIds.remove(id)) claimedTransactionOrder.remove(id)
-        }
-    }
-
-    /**
-     * Upload one observer-delivered purchase: claim → upload → unclaim on
-     * failure. Returns true when the upload succeeded and the caller should
-     * acknowledge/consume the purchase. On failure the claim is released so
-     * the next Play redelivery (same session or next launch) retries the
-     * upload — the server is idempotent on transactionId, so a retry can't
-     * double-apply.
-     */
-    internal suspend fun uploadObservedTransaction(id: String, receipt: String): Boolean {
-        if (!claimTransaction(id)) return false
-        return try {
-            applyReceipts(listOf(receipt))
-            true
-        } catch (_: Exception) {
-            unclaimTransaction(id)
-            false
-        }
-    }
-
-    // ------------------------------------------------------------------
     // User lifecycle
     // ------------------------------------------------------------------
 
@@ -418,16 +357,13 @@ class SalesClient(
      *
      * Also wipes the stable `clientId`, so the next [ensureUser] creates a
      * genuinely NEW guest user instead of de-duplicating back to this one —
-     * a real identity reset (useful for testing). Also clears the in-flight
-     * transaction-claim set and empties the analytics outbox (queued events
-     * belonged to the identity being discarded).
+     * a real identity reset (useful for testing). Also empties the analytics
+     * outbox (queued events belonged to the identity being discarded).
      */
     fun clearUser() {
         tokenStore.clear()
         tokenStore.clearClientId()
         synchronized(lock) {
-            claimedTransactionIds.clear()
-            claimedTransactionOrder.clear()
             _currentUser = null
             _paywallsByKey = emptyMap()
             _remoteConfigCache = emptyMap()

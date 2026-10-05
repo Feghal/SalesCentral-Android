@@ -33,11 +33,18 @@ sealed class PurchaseResult {
     /**
      * Google Play returned a purchase (sometimes with no purchase sheet — an
      * already-owned product, an already-active subscription, or a re-test)
-     * but it did NOT grant a current entitlement: the backend rejected it
-     * (e.g. `expired_transaction`, `revoked_transaction`,
-     * `product_not_registered`). The user was NOT charged for anything new —
-     * **do not unlock**; show your paywall / "subscription expired" state.
-     * [reason] is the backend's machine code.
+     * but it does NOT grant a current entitlement: the backend rejected it
+     * for a reason that can never change — [reason] is its machine code,
+     * `expired_transaction`, `revoked_transaction`, `invalid_transaction` or
+     * `invalid_receipt`. **Do not unlock**; show your paywall /
+     * "subscription expired" state.
+     *
+     * Money (1.4.2): the SDK leaves the purchase unacknowledged and does not
+     * retry it, so if Play charged for it, Google refunds it automatically
+     * within 3 days and revokes it. (Before 1.4.2 the purchase was
+     * acknowledged first, which cancelled that refund.) A rejection a later
+     * upload can fix — `product_not_registered`, `verification_failed`, … —
+     * is not this case: `purchase()` throws [SalesError.ReceiptUpload] for it.
      */
     data class NotEntitled(val reason: String) : PurchaseResult()
 

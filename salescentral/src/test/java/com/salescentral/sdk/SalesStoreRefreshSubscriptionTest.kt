@@ -13,9 +13,10 @@ import org.junit.Test
  * grant applied on the Play observer path reaches `user.credits`.
  *
  * The observer path (`PlayBillingConnector.handleObservedPurchase`) is
- * `client.uploadObservedTransaction` → acknowledge → `store.refreshSubscription()`;
- * the upload updates `SalesClient.currentUser` and nothing in between writes
- * the store — which is exactly what these tests replay, minus Play.
+ * `client.applyReceipt` → acknowledge (only when the receipt was applied) →
+ * `store.refreshSubscription()`; the upload updates `SalesClient.currentUser`
+ * and nothing in between writes the store — which is exactly what these tests
+ * replay, minus Play.
  */
 class SalesStoreRefreshSubscriptionTest {
 
@@ -48,7 +49,7 @@ class SalesStoreRefreshSubscriptionTest {
         // Pending consumable resolving / launch sweep / purchase completing after
         // its screen is gone: the receipt is uploaded on the observer path.
         transport.enqueue(200, appliedResponse(balance = 600))
-        assertTrue(store.client.uploadObservedTransaction("tok-1", receipt))
+        assertTrue(store.client.applyReceipt(receipt).applied.single().ok)
         assertEquals("the upload updates the client only", 600, store.client.currentUser?.credits?.balance)
         assertEquals("…the store has not been told yet", 100, store.creditBalance)
 
@@ -67,7 +68,7 @@ class SalesStoreRefreshSubscriptionTest {
         // The client's snapshot still says free (the apply response predates the
         // server-side upgrade); the subscription read is the source of truth.
         transport.enqueue(200, appliedResponse(balance = 600, tier = "free"))
-        assertTrue(store.client.uploadObservedTransaction("tok-1", receipt))
+        assertTrue(store.client.applyReceipt(receipt).applied.single().ok)
 
         transport.enqueue(200, proSubscription)
         store.refreshSubscription()
@@ -83,7 +84,7 @@ class SalesStoreRefreshSubscriptionTest {
         val transport = FakeTransport()
         val store = bootstrappedStore(transport)
         transport.enqueue(200, appliedResponse(balance = 600))
-        assertTrue(store.client.uploadObservedTransaction("tok-1", receipt))
+        assertTrue(store.client.applyReceipt(receipt).applied.single().ok)
 
         transport.enqueue(500, """{ "ok": false, "error": "internal_error" }""")
         store.refreshSubscription()

@@ -290,45 +290,9 @@ class SalesClientTest {
     }
 
     // ------------------------------------------------------------------
-    // Transaction claims (mirrors ObservedUploadTests.swift)
+    // Receipt uploads (which upload is finished with Play is decided by
+    // PlayBillingConnector — see PlayBillingConnectorTest)
     // ------------------------------------------------------------------
-
-    @Test
-    fun `claimTransaction is exclusive and unclaim releases`() = runTest {
-        val client = TestFixtures.client(FakeTransport())
-        assertTrue(client.claimTransaction("t1"))
-        assertFalse(client.claimTransaction("t1"))
-        client.unclaimTransaction("t1")
-        assertTrue(client.claimTransaction("t1"))
-    }
-
-    @Test
-    fun `claim cap prunes oldest ids first`() = runTest {
-        val client = TestFixtures.client(FakeTransport())
-        for (i in 0 until 513) assertTrue(client.claimTransaction("t$i"))
-        // t0 was pruned (oldest), so it is claimable again; t512 is not.
-        assertTrue(client.claimTransaction("t0"))
-        assertFalse(client.claimTransaction("t512"))
-    }
-
-    @Test
-    fun `uploadObservedTransaction releases the claim on failure and keeps it on success`() = runTest {
-        val transport = FakeTransport()
-        val client = TestFixtures.client(transport)
-        transport.enqueue(200, TestFixtures.bundleJson())
-        client.ensureUser()
-
-        // Failure path: server rejects → claim released for redelivery retry.
-        transport.enqueue(500, """{ "error": "server_error" }""")
-        assertFalse(client.uploadObservedTransaction("txn-1", "{}"))
-        assertTrue(client.claimTransaction("txn-1"))
-        client.unclaimTransaction("txn-1")
-
-        // Success path: claim sticks so a duplicate delivery is skipped.
-        transport.enqueue(200, """{ "applied": [ { "ok": true } ] }""")
-        assertTrue(client.uploadObservedTransaction("txn-1", "{}"))
-        assertFalse(client.uploadObservedTransaction("txn-1", "{}"))
-    }
 
     @Test
     fun `applyReceipts refreshes the cached user`() = runTest {
@@ -452,7 +416,6 @@ class SalesClientTest {
         transport.enqueue(200, TestFixtures.bundleJson(extras = """, "remoteConfig": { "a": 1 }"""))
         client.ensureUser()
         val oldClientId = store.readClientId()
-        client.claimTransaction("t1")
 
         client.clearUser()
 
@@ -460,7 +423,6 @@ class SalesClientTest {
         assertNull(store.readClientId())
         assertNull(client.currentUser)
         assertEquals(0, client.remoteConfigCache.size)
-        assertTrue(client.claimTransaction("t1")) // claim set cleared
 
         // Next ensureUser mints a NEW clientId — a genuine identity reset.
         transport.enqueue(200, TestFixtures.bundleJson(userId = "u9"))

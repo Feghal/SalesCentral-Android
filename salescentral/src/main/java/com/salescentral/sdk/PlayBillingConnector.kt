@@ -41,6 +41,8 @@ class PlayBillingConnector internal constructor(
     private val client: SalesClient,
     /** Called after an observed (out-of-band) purchase was applied server-side. */
     internal var onObservedPurchaseApplied: (suspend () -> Unit)? = null,
+    /** Where the observer path and sweeps run. The tests hand in one on their scheduler. */
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
 
     constructor(
@@ -48,8 +50,6 @@ class PlayBillingConnector internal constructor(
         client: SalesClient,
         onObservedPurchaseApplied: (suspend () -> Unit)? = null,
     ) : this(BillingClientPlayStore(context), client, onObservedPurchaseApplied)
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /**
      * The one in-flight purchase() call awaiting its listener callback.
@@ -261,7 +261,21 @@ class PlayBillingConnector internal constructor(
         }
     }
 
-    /** Upload + acknowledge one dialog-delivered purchase. */
+    /**
+     * Upload one dialog-delivered (or already-owned) purchase and finish it
+     * with Play only if the server applied it (audit B2):
+     *  - applied → acknowledged / consumed → [PurchaseResult.Success];
+     *  - rejected for good ([ReceiptVerdict.TERMINAL]) → left unacknowledged,
+     *    so Google refunds it → [PurchaseResult.NotEntitled];
+     *  - not applied yet ([ReceiptVerdict.RETRY]: a failed upload, or the
+     *    server's `ok: false` for a reason a retry can fix) → left
+     *    unacknowledged for the observer to re-upload → throws
+     *    [SalesError.ReceiptUpload]. Play has charged the user by now, which
+     *    a caller cannot tell from a pre-dialog Network/Http otherwise. Via
+     *    [applyOwnedPurchase] (ITEM_ALREADY_OWNED) the purchase may already be
+     *    acknowledged: nothing new was charged there — same error class, see
+     *    its KDoc.
+     */
     private suspend fun finishPurchase(productId: String, purchase: Purchase): PurchaseResult {
         when (purchase.purchaseState) {
             Purchase.PurchaseState.PENDING -> {
@@ -274,47 +288,55 @@ class PlayBillingConnector internal constructor(
                 return PurchaseResult.Unverified("unspecified_purchase_state")
             }
         }
-        val txnId = purchase.purchaseToken
         SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — purchased, uploading receipt")
-        // Claim this purchase so the observer doesn't ALSO upload it
-        // concurrently (which would race on the server). purchase() is the
-        // authoritative uploader here — it needs the response.
-        client.claimTransaction(txnId)
-        val resp: ApplyResult
-        try {
-            resp = client.applyReceipt(receiptString(purchase))
+        // Under [processing], so the observer path never uploads the same
+        // purchase at the same time (which would race on the server).
+        val upload = processing.withLock {
+            upload(purchase).also { if (it is Upload.Applied) finishWithPlay(purchase) }
+        }
+        return when (upload) {
+            is Upload.Applied -> {
+                SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — applied ${upload.result.applied.size} receipt(s)")
+                PurchaseResult.Success(upload.result.applied)
+            }
+            is Upload.Terminal -> {
+                SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — rejected for good (${upload.reason}); left unacknowledged so Google refunds it")
+                PurchaseResult.NotEntitled(upload.reason)
+            }
+            is Upload.Retry -> {
+                SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — not applied (${upload.cause.message}); left unacknowledged for a retry")
+                throw SalesError.ReceiptUpload(productId, upload.cause)
+            }
+        }
+    }
+
+    /** Serialises upload + finish across purchase(), the purchase listener and the sweep. */
+    private val processing = Mutex()
+
+    /** One upload's outcome, per [ReceiptVerdict]. */
+    private sealed class Upload {
+        class Applied(val result: ApplyResult) : Upload()
+        class Terminal(val reason: String) : Upload()
+
+        /** [cause]: the upload's own failure, or [SalesError.ReceiptNotApplied] with the server's code. */
+        class Retry(val cause: SalesError) : Upload()
+    }
+
+    /** Upload [purchase]'s receipt and classify the answer. Never finishes anything with Play. */
+    private suspend fun upload(purchase: Purchase): Upload {
+        val resp = try {
+            client.applyReceipt(receiptString(purchase))
         } catch (e: CancellationException) {
-            client.unclaimTransaction(txnId)
             throw e
         } catch (e: Exception) {
-            // Upload failed (offline / server error). Release the claim so
-            // the observer can retry this purchase — otherwise it stays
-            // claimed and unacknowledged, skipped by the observer until the
-            // next cold launch. Surface it as ReceiptUpload, not the raw
-            // failure: Play has charged the user by now, which a caller
-            // cannot tell from a pre-dialog Network/Http otherwise (see
-            // SalesError.ReceiptUpload for the observer's retry points).
-            // Via applyOwnedPurchase (ITEM_ALREADY_OWNED) the purchase may
-            // already be acknowledged: nothing new was charged there and the
-            // sweep won't revisit it — same error class, see the KDoc.
-            client.unclaimTransaction(txnId)
-            val cause = e as? SalesError ?: SalesError.Network(e.message ?: e.javaClass.simpleName)
-            SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — receipt upload failed, left unacknowledged for the observer: ${cause.message}")
-            throw SalesError.ReceiptUpload(productId, cause)
+            return Upload.Retry(e as? SalesError ?: SalesError.Network(e.message ?: e.javaClass.simpleName))
         }
-        // The server accepted the receipt — NOW finish the purchase with
-        // Google (the analog of txn.finish()).
-        finishWithPlay(purchase)
-        // The backend rejects receipts it can't honor (expired / revoked /
-        // unregistered). Don't report those as a successful purchase — the
-        // user gained nothing new.
         val first = resp.applied.firstOrNull()
-        if (first != null && !first.ok) {
-            SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — receipt not applied: ${first.error ?: "unknown"}")
-            return PurchaseResult.NotEntitled(first.error ?: "not_entitled")
+        return when (ReceiptVerdict.of(first)) {
+            ReceiptVerdict.APPLIED -> Upload.Applied(resp)
+            ReceiptVerdict.TERMINAL -> Upload.Terminal(first?.error ?: "not_entitled")
+            ReceiptVerdict.RETRY -> Upload.Retry(SalesError.ReceiptNotApplied(first?.error ?: ReceiptVerdict.NO_RECEIPT_RESULT))
         }
-        SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — applied ${resp.applied.size} receipt(s)")
-        return PurchaseResult.Success(resp.applied)
     }
 
     /** Re-apply an already-owned purchase (ITEM_ALREADY_OWNED path). */
@@ -372,21 +394,36 @@ class PlayBillingConnector internal constructor(
     }
 
     /**
-     * Observer path for one purchase: claim → upload → acknowledge only on
-     * success. On failure the claim is released so a redelivery (next sweep
-     * or next launch) retries — the server is idempotent on transaction id.
+     * Observer path for one purchase: upload → finish only what the server
+     * applied. Anything else stays unacknowledged, so a redelivery (next
+     * sweep or next launch) retries it — the server is idempotent on the
+     * transaction id — or, for a [ReceiptVerdict.TERMINAL] rejection, Google
+     * refunds it.
      */
     private suspend fun handleObservedPurchase(purchase: Purchase) {
-        if (client.uploadObservedTransaction(purchase.purchaseToken, receiptString(purchase))) {
-            finishWithPlay(purchase)
-            onObservedPurchaseApplied?.invoke()
+        val applied = processing.withLock {
+            when (val upload = upload(purchase)) {
+                is Upload.Applied -> {
+                    finishWithPlay(purchase)
+                    true
+                }
+                is Upload.Terminal -> {
+                    SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${purchase.products} rejected for good (${upload.reason}); left unacknowledged so Google refunds it")
+                    false
+                }
+                is Upload.Retry -> {
+                    SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${purchase.products} not applied (${upload.cause.message}); left unacknowledged for a retry")
+                    false
+                }
+            }
         }
+        if (applied) onObservedPurchaseApplied?.invoke()
     }
 
     /**
      * Tell Google the purchase was granted: consume consumables (so they
-     * can be repurchased), acknowledge everything else. Never called before
-     * the server accepted the receipt.
+     * can be repurchased), acknowledge everything else. Only ever called for
+     * a receipt the server APPLIED ([Upload.Applied]).
      */
     private suspend fun finishWithPlay(purchase: Purchase) {
         val catalog = client.configuredProducts.associateBy { it.productId }

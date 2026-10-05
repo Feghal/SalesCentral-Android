@@ -31,14 +31,17 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
     class AttestUnsupported : SalesError("Device attestation unsupported on this device")
 
     /**
-     * Google Play completed the purchase of [productId] but uploading its
-     * receipt to the backend failed ([cause]: the [Network] / [Http] /
-     * [Decoding] the upload threw, with a non-`SalesError` wrapped as
-     * [Network]). Thrown by [SalesCentral.purchase] in place of the raw
-     * failure because the money state is specific and unlike any other
-     * purchase error: the user IS charged, the server has NOT recorded the
-     * purchase, and the SDK left it unacknowledged with its upload claim
-     * released so the purchase observer re-uploads it — on the next process
+     * Google Play completed the purchase of [productId] but the backend has
+     * not applied it: the receipt upload failed ([cause]: the [Network] /
+     * [Http] / [Decoding] the upload threw, with a non-`SalesError` wrapped
+     * as [Network]), or — 1.4.2 — the server answered but did not apply the
+     * receipt for a reason a later upload can fix ([cause]: a
+     * [ReceiptNotApplied] carrying the server's code, e.g.
+     * `verification_failed`, `product_not_registered`). Thrown by
+     * [SalesCentral.purchase] in place of the raw failure because the money
+     * state is specific and unlike any other purchase error: the user IS
+     * charged, the server has NOT applied the purchase, and the SDK left it
+     * unacknowledged so the purchase observer re-uploads it — on the next process
      * launch (`SalesCentral.start` → `PlayBillingConnector.startObserving` →
      * `sweepUnacknowledged`, which runs once per process after bootstrap;
      * returning to the foreground does not re-sweep), earlier only if Play
@@ -61,14 +64,35 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
         SalesError("Receipt upload failed for $productId: ${cause.message}", cause)
 
     /**
+     * The server answered a receipt upload but did not apply the receipt
+     * (`applied[0].ok == false`) for a reason a later upload can fix —
+     * [reason] is the server's per-receipt code: `verification_failed` (the
+     * server could not verify it with Google right now: an API, permission or
+     * clock problem), `product_not_registered`, `pending_transaction`,
+     * `package_name_mismatch`, `production_receipt_on_sandbox_user`,
+     * `ownership_boundary`, `transaction_owner_mismatch`, a code this SDK
+     * does not know, or `no_receipt_result` when the answer carried none.
+     *
+     * Only ever seen as a [ReceiptUpload]'s [ReceiptUpload.cause] (1.4.2):
+     * the purchase stays unacknowledged and the SDK re-uploads it, and `code`
+     * reads through to [reason]. A rejection that can never apply
+     * (`expired_transaction`, `revoked_transaction`, `invalid_transaction`,
+     * `invalid_receipt`) is not this error: `purchase()` returns
+     * [PurchaseResult.NotEntitled] for those.
+     */
+    class ReceiptNotApplied(val reason: String) : SalesError("Receipt not applied: $reason")
+
+    /**
      * The server's `error` code if this is an HTTP error, otherwise null.
      * Handy for `when (err.code) { … }` paywall / restore flows. A
-     * [ReceiptUpload] answers with its [ReceiptUpload.cause]'s code.
+     * [ReceiptUpload] answers with its [ReceiptUpload.cause]'s code, a
+     * [ReceiptNotApplied] with the server's per-receipt [ReceiptNotApplied.reason].
      */
     val code: String?
         get() = when (this) {
             is Http -> errorCode
             is ReceiptUpload -> cause.code
+            is ReceiptNotApplied -> reason
             else -> null
         }
 
