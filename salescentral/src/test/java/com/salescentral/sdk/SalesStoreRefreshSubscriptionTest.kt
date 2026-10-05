@@ -124,6 +124,37 @@ class SalesStoreRefreshSubscriptionTest {
     }
 
     @Test
+    fun `a subscription in billing retry reaches the store with its status`() = runTest {
+        // GO AI's one-subscription guard reads subscription.status == "billing_retry"
+        // (account hold on Play). The server's currentSubscription answer, as
+        // purchaseController.js exports.currentSubscription builds it.
+        val transport = FakeTransport()
+        val store = bootstrappedStore(transport)
+        transport.enqueue(
+            200,
+            """
+            {
+              "ok": true,
+              "subscription": {
+                "id": "sub-1", "productId": "goai.sub.weekly", "status": "billing_retry",
+                "expiresAt": "2026-10-01T00:00:00.000Z", "isAutoRenewing": true, "isInTrial": false,
+                "trialEndsAt": null, "environment": "Production",
+                "billingIssueDetectedAt": "2026-10-01T00:00:00.000Z", "gracePeriodExpiresAt": null,
+                "isInBillingRetry": true
+              },
+              "premium": { "tier": "free" }
+            }
+            """.trimIndent(),
+        )
+
+        store.refreshSubscription()
+
+        assertEquals("billing_retry", store.subscription.value?.subscription?.status)
+        assertEquals(ServerFixtures.WEEKLY, store.subscription.value?.subscription?.productId)
+        assertFalse(store.isPaid)
+    }
+
+    @Test
     fun `analyticsOnly short-circuits before any request`() = runTest {
         val transport = FakeTransport()
         val tokenStore = InMemoryTokenStore().apply { writeServerAnalyticsOnly(true) }
