@@ -85,7 +85,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.4.2")
+    implementation("com.github.Feghal:SalesCentral-Android:1.4.3")
 }
 ```
 
@@ -219,7 +219,12 @@ val products: List<ProductDetails> = SalesCentral.loadProducts()
 suspend fun buy(activity: Activity, product: ProductDetails) {
     try {
         when (val result = SalesCentral.purchase(activity, product)) {
-            is PurchaseResult.Success -> showThanks()
+            is PurchaseResult.Success -> {
+                // alreadyApplied (1.4.3): Play said "already owned" and the
+                // purchase had been applied before — no new charge, not a sale.
+                if (!result.alreadyApplied) recordSale(product)
+                showThanks()
+            }
             is PurchaseResult.UserCancelled -> {}
             is PurchaseResult.Pending -> showPendingHint()
             is PurchaseResult.Unverified -> showError(result.reason)
@@ -232,7 +237,9 @@ suspend fun buy(activity: Activity, product: ProductDetails) {
         // it yet — e.code says why). The SDK keeps retrying; say so.
         showPaymentWillApply()
     } catch (e: SalesError) {
-        showError(e.message) // before Play charged anything
+        // Almost always before Play charged anything. Play can rarely report a
+        // failure for a purchase it then completes; the SDK's sweep applies it.
+        showError(e.message)
     }
 }
 
@@ -257,14 +264,28 @@ Register subscriptions in the admin as `auto_renewable_subscription`;
 consumables (`consumable`) and passes (`non_renewing_subscription`) are
 consumed instead of acknowledged so they can be bought again.
 
-**Unfinished purchases are retried for you** (1.4.2): one the server has not
-applied yet, or one Play refused to acknowledge, is retried on every return
-to the foreground, when the network comes back, and on a backoff timer while
-the app runs (30 s, 2 min, 10 min, 30 min, 1 h, then every 2 h), and at the
-next launch — until Play's 3-day acknowledgement window ends. A purchase
-completed while the app was away (a pending payment approved) is picked up
-on the next foreground. A rejection that can never apply (expired, revoked)
-is not retried; Google refunds it.
+**Unfinished purchases are retried for you** (1.4.2+): one the server has not
+applied yet, or one Play refused to acknowledge, is retried — once any
+bootstrap succeeded — on every return to the foreground, when the network
+comes back, and on a backoff timer while the app runs (30 s, 2 min, 10 min,
+30 min, 1 h, then every 2 h, each ±20%; 10 min, 1 h, 4 h, then every 8 h for
+a code only an operator or identity change can fix, such as
+`product_not_registered` — each upload costs a Play Integrity token), and at
+the next launch. Uploads stop when Play's 3-day acknowledgement window ends;
+a purchase the server already applied is never uploaded again, only
+acknowledged / consumed, for as long as Play lists it unfinished. A purchase
+completed while the app was away (a pending payment approved) is picked up on
+the next foreground. A rejection that can never apply (expired, revoked) is
+not retried; Google refunds it. Play Integrity requests are given up after
+25 s and Play's acknowledge / consume / queries after 20 s, so a hung call
+cannot stall the rest.
+
+A pass (`non_renewing_subscription`) bought under SDK ≤ 1.4.1 was
+acknowledged, not consumed. 1.4.3 leaves such a pass as it is — consuming it
+now would make it unrestorable, and re-uploading it could grant it again — so,
+as under 1.4.1, that Google account cannot buy the same pass again (Play
+allows a re-purchase only after a consume). Passes bought under 1.4.2+ are
+consumed once applied.
 
 **Read what a product grants** — for paywall benefit rows, without
 hard-coding them:
@@ -450,6 +471,29 @@ is never applied, Google refunds it after ≈3 days — so branch on it before
 automatically rather than that nothing happened. `e.cause` is the original
 error; `e.code` / `e.isClientError` read through to it.
 
+`SalesError.Network.integrityErrorCode` (public since 1.4.3) is set when Play
+Integrity could not produce a token for an attested call: Google's
+`IntegrityErrorCode` (e.g. `-14` PLAY_STORE_VERSION_OUTDATED → ask the user
+to update the Play Store; `-8` TOO_MANY_REQUESTS), `0` when it failed without
+a code (no answer within 25 s), null for a plain transport failure.
+
+## Purchase records on the device
+
+Since 1.4.2 the SDK keeps a small record per unfinished Play purchase in
+app-private `SharedPreferences`, `<your package>.centralSales.purchases`:
+whether the server applied it, when to retry, whether it was rejected for
+good. Records are keyed by a SHA-256 hash of the purchase token (the token
+itself is not stored) and are dropped 4 days after they were created.
+
+**Auto Backup: no need to exclude it.** What a record says holds on any
+device: the purchase token is the same wherever the Google account
+installs the app, an "applied" record only spares an upload, and a
+"rejected for good" one only spares a futile retry. Excluding it is safe
+too — the SDK re-learns from Play's purchase list at the cost of one upload
+per unfinished purchase. If your backup rules exclude the SDK's identity
+file `<your package>.centralSales.xml` (a per-install SalesCentral
+identity), exclude this file as well for consistency.
+
 ## Token storage
 
 Default store is app-private `SharedPreferences`. Unlike the iOS Keychain
@@ -464,7 +508,7 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (203)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (225)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 

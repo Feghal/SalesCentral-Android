@@ -398,12 +398,19 @@ object SalesCentral {
      *
      * UI should branch on the returned [PurchaseResult] for normal flow
      * outcomes ([PurchaseResult.NotEntitled]: rejected for good, left for
-     * Google to refund) and catch for failures — and catch
+     * Google to refund; [PurchaseResult.Success.alreadyApplied]: nothing new
+     * was charged — not a sale) and catch for failures — and catch
      * [SalesError.ReceiptUpload] separately: it is the one thrown failure
      * where Play has already charged the user (the upload failed, or the
      * server could not apply the receipt yet — `e.code` says why, e.g.
      * `product_not_registered`); the SDK re-uploads it on its own, see that
      * error's doc, so the copy must not read as "nothing happened".
+     *
+     * A [SalesError.InvalidState] `billing_error_<code>` is Play reporting a
+     * failure for the sheet. Usually nothing was charged, but Play can report
+     * an `ERROR` / `NETWORK_ERROR` (or an OK with no purchase) for a purchase
+     * it then completes; the SDK's sweep finds such a purchase in Play's list
+     * and applies it, so never promise "you were not charged" for it.
      *
      * [offerToken] selects a specific subscription offer; when null the
      * product's first offer is used.

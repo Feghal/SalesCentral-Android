@@ -45,18 +45,23 @@ sealed class PurchaseResult {
     /**
      * Google Play returned a purchase (sometimes with no purchase sheet — an
      * already-owned product, an already-active subscription, or a re-test)
-     * but it does NOT grant a current entitlement: the backend rejected it
-     * for a reason that can never change — [reason] is its machine code,
-     * `expired_transaction`, `revoked_transaction`, `invalid_transaction` or
-     * `invalid_receipt`. **Do not unlock**; show your paywall /
-     * "subscription expired" state.
+     * but it does NOT grant a current entitlement. [reason] is the machine
+     * code:
+     *  - `expired_transaction`, `revoked_transaction`, `invalid_transaction`,
+     *    `invalid_receipt`: the backend rejected the purchase for a reason
+     *    that can never change. Money (1.4.2): the SDK leaves it
+     *    unacknowledged and does not retry it, so if Play charged for it,
+     *    Google refunds it automatically within 3 days and revokes it.
+     *    (Before 1.4.2 it was acknowledged first, which cancelled that refund.)
+     *  - `already_owned_purchase_not_found`: Play answered "already owned"
+     *    but its purchase list holds no purchase of the product — nothing was
+     *    charged and nothing was uploaded (Google names a stale Play cache as
+     *    a cause; a later attempt may succeed).
      *
-     * Money (1.4.2): the SDK leaves the purchase unacknowledged and does not
-     * retry it, so if Play charged for it, Google refunds it automatically
-     * within 3 days and revokes it. (Before 1.4.2 the purchase was
-     * acknowledged first, which cancelled that refund.) A rejection a later
-     * upload can fix — `product_not_registered`, `verification_failed`, … —
-     * is not this case: `purchase()` throws [SalesError.ReceiptUpload] for it.
+     * **Do not unlock**; show your paywall / "subscription expired" state. A
+     * rejection a later upload can fix — `product_not_registered`,
+     * `verification_failed`, … — is not this case: `purchase()` throws
+     * [SalesError.ReceiptUpload] for it.
      */
     data class NotEntitled(val reason: String) : PurchaseResult()
 

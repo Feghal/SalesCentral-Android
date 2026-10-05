@@ -417,11 +417,14 @@ class PlayBillingConnector internal constructor(
      * first offer is used (the base plan for single-offer products).
      *
      * Throws [SalesError.Network] / [SalesError.InvalidState] for failures
-     * BEFORE Play charged anything (connection, product/offer lookup, a
-     * non-OK dialog launch), and [SalesError.ReceiptUpload] when Play
-     * completed the purchase but the server has not applied it — the one
-     * failure where the user is already charged; see that error's doc for
-     * how the SDK retries it.
+     * before Play charged anything (connection, product/offer lookup, a
+     * non-OK dialog launch) — and [SalesError.InvalidState] also when Play's
+     * listener reports a failure (`billing_error_<code>`), which can, rarely,
+     * follow a charge Play then completes (an ERROR / NETWORK_ERROR, an OK
+     * with no purchase): the sweep finds and applies such a purchase.
+     * Throws [SalesError.ReceiptUpload] when Play completed the purchase but
+     * the server has not applied it — the user is charged; see that error's
+     * doc for how the SDK retries it.
      */
     suspend fun purchase(
         activity: Activity,

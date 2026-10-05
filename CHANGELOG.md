@@ -4,11 +4,78 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.4.3] - 2026-10-05
+
+Review fixes on top of 1.4.2 (neither was published). Source-compatible
+with 1.4.2: `PurchaseResult.Success` gains a defaulted property and
+`SalesError.Network.integrityErrorCode` becomes public; no new subtype.
+
+### Fixed
+- **Re-buying a purchase the server already applied never re-uploads it.**
+  On "already owned" the SDK uploaded the purchase again even when its own
+  record showed the server had applied it; a failed re-upload (offline, a
+  Play Integrity quota, a 5xx) marked the sale "not applied" and threw
+  `ReceiptUpload`, and from then on only a successful upload could finish it
+  — a long outage meant Google refunding a sale the server had granted. It
+  is now only acknowledged / consumed (no server call), and `purchase()`
+  returns `Success`.
+- **The retry machinery runs after any successful bootstrap.** Only
+  `start()`'s own bootstrap started it: an app that refreshed through
+  `store.bootstrap()` after a failed `start()` got no foreground, network or
+  timer retries. Now every successful bootstrap starts it, and so does a
+  purchase made while a user exists.
+- **A hung call can no longer stall the SDK.** A Play Integrity token
+  request now gives up after 25 s, and Play's acknowledge, consume and
+  purchase / product queries after 20 s. Before, one request Play never
+  answered blocked every bootstrap, credit spend, restore and purchase
+  upload for the life of the process (asserted calls take turns since
+  1.4.2), or every purchase's finish.
+- **Finishing goes on while Play still lists a purchase unfinished.** A
+  stale "not owned" from Play's cache, or the 3-day mark passing, could
+  leave an applied purchase unacknowledged (refunded) or a pack the server
+  had acknowledged unconsumed (blocking a re-buy). A purchase the server
+  applied is now finished on every sweep until Play stops listing it; a pack
+  Play lists as acknowledged — only the server acknowledges one, after
+  applying it — is consumed without an upload.
+- **Passes bought under SDK ≤ 1.4.1 are left alone.** 1.4.2 uploaded and
+  consumed every acknowledged `non_renewing_subscription`: one with no
+  record on this server would be granted again, and a consumed pass cannot
+  be restored. An acknowledged pass is now consumed only when this SDK
+  applied it; an older SDK's pass stays as it was (and, as under 1.4.1,
+  cannot be bought again on that account).
+- **Fewer Play Integrity tokens on rejections only an operator can fix.**
+  `product_not_registered`, `package_name_mismatch`, `ownership_boundary`,
+  `production_receipt_on_sandbox_user` and `transaction_owner_mismatch`
+  are retried after 10 min, 1 h, 4 h, then every 8 h (about 11 uploads over
+  3 days instead of about 40). Every retry wait is spread ±20%, so devices
+  that failed together don't retry in the same second.
+
+### Added
+- `PurchaseResult.Success.alreadyApplied`: true when Play answered "already
+  owned" — nothing was charged — and the purchase had been applied before;
+  don't count such a Success as a sale. False for a purchase this call
+  charged.
+- `SalesError.Network.integrityErrorCode` is public: Google's
+  `IntegrityErrorCode` when Play Integrity could not produce a token (e.g.
+  `-14` PLAY_STORE_VERSION_OUTDATED), `0` when it failed without one (a
+  timeout), null for a transport failure.
+
+### Docs
+- README: what `<package>.centralSales.purchases` holds and why apps need
+  not exclude it from Auto Backup; `alreadyApplied` in the purchase example;
+  the retry schedules; older SDKs' passes.
+- `PurchaseResult.NotEntitled` lists `already_owned_purchase_not_found`.
+- `purchase()`: an `InvalidState` from Play's listener can, rarely, follow a
+  charge Play then completes (the sweep applies it).
+- 1.4.2's "every existing call site keeps compiling" was wrong; corrected
+  below.
+
 ## [1.4.2] - 2026-10-05
 
-Google Play sales made correct. Every existing call site keeps compiling;
-"Changed" lists what an app that branches on purchase outcomes should
-re-read.
+Google Play sales made correct. Existing call sites keep compiling, with
+one exception: a `when` over `SalesError`'s subtypes with no `else` branch
+must now handle the new `SalesError.ReceiptNotApplied`. "Changed" lists what
+an app that branches on purchase outcomes should re-read.
 
 ### Fixed
 - **Subscriptions can be listed and sold.** The server sends a
