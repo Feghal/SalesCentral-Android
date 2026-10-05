@@ -246,6 +246,100 @@ class PlayPurchaseFlowTest {
         assertTrue("its 3-day refund still stands", rig.play.acknowledgeCalls().isEmpty())
     }
 
+    // ------------------------------------------------------------------
+    // Fix round 1, I-1 / M-1: a re-buy of a purchase the server already applied
+    // ------------------------------------------------------------------
+
+    private fun ledgerState(rig: BillingTestRig, token: String) = rig.ledger.get(PurchaseLedger.key(token))?.state
+
+    @Test
+    fun `re-buying a subscription the server already applied only acknowledges it, server down or not`() = rigTest { rig ->
+        rig.bootstrap()
+        val held = FakePlayStore.purchase(weekly, "tok-held", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, held)
+        // The first purchase: applied, but Play refused to acknowledge it.
+        rig.transport.enqueue(200, applied(weekly, "tok-held"))
+        repeat(3) { rig.play.acknowledgeAnswers += BillingResponseCode.ERROR }
+        assertTrue(rig.buy(weekly, held) is PurchaseResult.Success)
+        assertEquals(PurchaseRecord.State.APPLIED, ledgerState(rig, "tok-held"))
+        // The user buys again; Play says already owned. The server is unreachable now.
+        rig.transport.enqueueNetworkFailure()
+        rig.play.onLaunch = { FakePlayStore.result(BillingResponseCode.ITEM_ALREADY_OWNED) }
+
+        val result = rig.connector.purchase(activity, FakePlayStore.productDetails(weekly, ProductType.SUBS, listOf("weekly-base")))
+
+        val success = result as PurchaseResult.Success
+        assertTrue("nothing new was charged or granted", success.alreadyApplied)
+        assertEquals("no second upload", 1, rig.uploads().size)
+        assertEquals("acknowledged now", 4, rig.play.acknowledgeCalls().size)
+        assertEquals(PurchaseRecord.State.FINISHED, ledgerState(rig, "tok-held"))
+    }
+
+    @Test
+    fun `re-buying a pack whose consume failed consumes it, with no upload and no new sale`() = rigTest { rig ->
+        rig.bootstrap()
+        val pack = FakePlayStore.purchase(tokens, "tok-pack")
+        rig.play.own(ProductType.INAPP, pack)
+        rig.transport.enqueue(200, ServerFixtures.applyResponse(ServerFixtures.appliedOk(tokens, "tok-pack")))
+        repeat(3) { rig.play.consumeAnswers += BillingResponseCode.NETWORK_ERROR }
+        rig.buy(tokens, pack)
+        rig.play.onLaunch = { FakePlayStore.result(BillingResponseCode.ITEM_ALREADY_OWNED) }
+
+        val result = rig.connector.purchase(activity, FakePlayStore.productDetails(tokens, ProductType.INAPP))
+
+        assertTrue((result as PurchaseResult.Success).alreadyApplied)
+        assertEquals(1, rig.uploads().size)
+        assertEquals(4, rig.play.consumeCalls().size)
+        assertTrue("the pack can be bought again", rig.play.owned[ProductType.INAPP]!!.isEmpty())
+    }
+
+    @Test
+    fun `already owned, no record of it, and the server already had it - no new sale`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.play.own(ProductType.SUBS, FakePlayStore.purchase(weekly, "tok-held", autoRenewing = true))
+        rig.play.onLaunch = { FakePlayStore.result(BillingResponseCode.ITEM_ALREADY_OWNED) }
+        rig.transport.enqueue(
+            200,
+            ServerFixtures.applyResponse(ServerFixtures.appliedOk(weekly, "tok-held", alreadyProcessed = true), tier = "pro"),
+        )
+
+        val result = rig.connector.purchase(activity, FakePlayStore.productDetails(weekly, ProductType.SUBS, listOf("weekly-base")))
+
+        assertTrue((result as PurchaseResult.Success).alreadyApplied)
+        assertEquals(listOf("acknowledge:tok-held"), rig.play.acknowledgeCalls())
+    }
+
+    @Test
+    fun `already owned and applied for the first time now is a sale`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.play.own(ProductType.SUBS, FakePlayStore.purchase(weekly, "tok-held", autoRenewing = true))
+        rig.play.onLaunch = { FakePlayStore.result(BillingResponseCode.ITEM_ALREADY_OWNED) }
+        rig.transport.enqueue(200, applied(weekly, "tok-held"))
+
+        val result = rig.connector.purchase(activity, FakePlayStore.productDetails(weekly, ProductType.SUBS, listOf("weekly-base")))
+
+        assertTrue("charged earlier, applied only now (an earlier upload failed)", !(result as PurchaseResult.Success).alreadyApplied)
+    }
+
+    @Test
+    fun `a new purchase the retry loop finished first is still a sale, and is not uploaded again`() = rigTest { rig ->
+        rig.bootstrap()
+        val bought = FakePlayStore.purchase(weekly, "tok-new", autoRenewing = true, acknowledged = true)
+        // The sweep got there between Play's charge and purchase()'s own upload.
+        rig.ledger.put(
+            PurchaseLedger.key("tok-new"),
+            PurchaseRecord(weekly, PurchaseRecord.State.FINISHED, firstSeenAtMs = 0),
+        )
+        rig.sheetAnswers(BillingResponseCode.OK, bought)
+
+        val result = rig.connector.purchase(activity, FakePlayStore.productDetails(weekly, ProductType.SUBS, listOf("weekly-base")))
+
+        val success = result as PurchaseResult.Success
+        assertTrue("the user was charged in this purchase", !success.alreadyApplied)
+        assertEquals(0, rig.uploads().size)
+        assertEquals("tok-new", success.applied.single().originalTransactionId)
+    }
+
     @Test
     fun `already owned but nowhere in Play's list is NotEntitled`() = rigTest { rig ->
         rig.bootstrap()

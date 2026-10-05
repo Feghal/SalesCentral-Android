@@ -450,10 +450,19 @@ class PlayBillingConnector internal constructor(
      *    (ITEM_ALREADY_OWNED) the purchase may already be acknowledged:
      *    nothing new was charged there — same error class, see its KDoc.
      *
-     * User-initiated, so it uploads now whatever the backoff says; a purchase
-     * already rejected for good is answered from the ledger without an upload.
+     * User-initiated, so it uploads now whatever the backoff says. Two cases
+     * are answered from the ledger without an upload: a purchase already
+     * rejected for good, and one the server already applied (fix round 1,
+     * I-1) — that one only needs finishing with Play, which no server or Play
+     * Integrity outage can block, and a failed re-upload must never turn an
+     * applied sale back into "not applied".
+     *
+     * [alreadyOwned]: reached through [applyOwnedPurchase] (Play answered
+     * ITEM_ALREADY_OWNED, so this call charged nothing) — then a Success the
+     * server had already applied before reports
+     * [PurchaseResult.Success.alreadyApplied].
      */
-    private suspend fun finishPurchase(productId: String, purchase: Purchase): PurchaseResult {
+    private suspend fun finishPurchase(productId: String, purchase: Purchase, alreadyOwned: Boolean = false): PurchaseResult {
         when (purchase.purchaseState) {
             Purchase.PurchaseState.PENDING -> {
                 SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — pending (slow payment / approval)")
@@ -473,17 +482,38 @@ class PlayBillingConnector internal constructor(
             val record = ledger.get(key)
                 ?: PurchaseRecord(productId, PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = nowMs())
             val decided = record.lastError
-            if (record.state == PurchaseRecord.State.GIVEN_UP && decided != null && decided in ReceiptVerdict.TERMINAL_ERRORS) {
-                Upload.Terminal(decided)
-            } else {
-                uploadAndRecord(purchase, key, record)
+            when {
+                record.state == PurchaseRecord.State.GIVEN_UP && decided != null && decided in ReceiptVerdict.TERMINAL_ERRORS ->
+                    Upload.Terminal(decided)
+                record.state == PurchaseRecord.State.APPLIED || record.state == PurchaseRecord.State.FINISHED -> {
+                    // The server applied it already: only Play is left to tell.
+                    finishAndRecord(purchase, key, record.copy(state = PurchaseRecord.State.APPLIED))
+                    Upload.AppliedEarlier
+                }
+                else -> uploadAndRecord(purchase, key, record)
             }
         }
         reschedule()
         return when (upload) {
             is Upload.Applied -> {
                 SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — applied ${upload.result.applied.size} receipt(s)")
-                PurchaseResult.Success(upload.result.applied)
+                val serverHadIt = upload.result.applied.firstOrNull()?.alreadyProcessed == true
+                PurchaseResult.Success(upload.result.applied, alreadyApplied = alreadyOwned && serverHadIt)
+            }
+            is Upload.AppliedEarlier -> {
+                SalesLog.info(SalesLog.Category.STORE, "purchase($productId) — applied earlier; finished with Play, no upload")
+                PurchaseResult.Success(
+                    listOf(
+                        AppliedReceipt(
+                            ok = true,
+                            transactionId = purchase.orderId,
+                            originalTransactionId = purchase.purchaseToken,
+                            productId = productId,
+                            alreadyProcessed = true,
+                        ),
+                    ),
+                    alreadyApplied = alreadyOwned,
+                )
             }
             is Upload.Terminal -> {
                 SalesLog.warn(SalesLog.Category.STORE, "purchase($productId) — rejected for good (${upload.reason}); left unacknowledged so Google refunds it")
@@ -516,7 +546,7 @@ class PlayBillingConnector internal constructor(
                 )
             }
             val purchase = result.purchases.firstOrNull { productId in it.products }
-            if (purchase != null) return finishPurchase(productId, purchase)
+            if (purchase != null) return finishPurchase(productId, purchase, alreadyOwned = true)
         }
         return PurchaseResult.NotEntitled("already_owned_purchase_not_found")
     }
@@ -592,6 +622,9 @@ class PlayBillingConnector internal constructor(
     /** One upload's outcome, per [ReceiptVerdict]. */
     private sealed class Upload {
         class Applied(val result: ApplyResult) : Upload()
+
+        /** No upload: the ledger says the server applied it before (finished with Play now). */
+        object AppliedEarlier : Upload()
         class Terminal(val reason: String) : Upload()
 
         /** [cause]: the upload's own failure, or [SalesError.ReceiptNotApplied] with the server's code. */
@@ -635,13 +668,15 @@ class PlayBillingConnector internal constructor(
                 val acknowledgedByServer = upload.result.applied.firstOrNull()?.acknowledged == true
                 finishAndRecord(purchase, key, applied, acknowledgedByServer)
             }
+            is Upload.AppliedEarlier -> {}
             is Upload.Terminal -> giveUp(key, record, upload.reason)
             is Upload.Retry -> {
                 val failures = record.failures + 1
                 ledger.put(
                     key,
                     record.copy(
-                        state = PurchaseRecord.State.NOT_APPLIED,
+                        // Never downgrade: a record the server applied stays applied.
+                        state = if (record.state == PurchaseRecord.State.APPLIED) PurchaseRecord.State.APPLIED else PurchaseRecord.State.NOT_APPLIED,
                         failures = failures,
                         retryAtMs = now + backoffMs(failures),
                         lastError = upload.cause.code ?: upload.cause.javaClass.simpleName,

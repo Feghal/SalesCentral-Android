@@ -8,8 +8,20 @@ sealed class PurchaseResult {
      * entitlements, feature unlocks) have been applied to the user.
      * [applied] is the per-receipt summary if you want to inspect what
      * changed.
+     *
+     * [alreadyApplied] (1.4.3): true when Play answered "already owned" — so
+     * nothing was charged — and the purchase had already been applied before
+     * this call (an earlier upload, or the SDK's own retry loop, granted it;
+     * this call only finished it with Play). Nothing new was charged or
+     * granted: **don't count it as a sale**. False whenever this call's own
+     * purchase charged the user, even if the retry loop happened to apply it
+     * first; false too when an already-owned purchase is applied for the
+     * first time now (its earlier upload had failed).
      */
-    data class Success(val applied: List<AppliedReceipt>) : PurchaseResult()
+    data class Success @JvmOverloads constructor(
+        val applied: List<AppliedReceipt>,
+        val alreadyApplied: Boolean = false,
+    ) : PurchaseResult()
 
     /** User dismissed the Google Play purchase dialog. Not an error. */
     object UserCancelled : PurchaseResult()
