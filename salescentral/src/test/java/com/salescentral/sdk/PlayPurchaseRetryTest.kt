@@ -403,12 +403,13 @@ class PlayPurchaseRetryTest {
         // Acknowledged by someone else (the server's backstop acknowledge) but
         // never consumed: it would block buying the same pack again.
         rig.play.own(ProductType.INAPP, FakePlayStore.purchase(tokens, "tok-1", acknowledged = true))
-        rig.transport.enqueue(200, applied(tokens, "tok-1", alreadyProcessed = true))
 
         rig.connector.startObserving()
         runCurrent()
 
         assertEquals(listOf("consume:tok-1"), rig.play.consumeCalls())
+        assertEquals("the server acknowledges only what it applied: no upload needed", 0, rig.uploads().size)
+        assertEquals("the stale balance is refreshed", 1, rig.observedApplied)
     }
 
     @Test
@@ -437,7 +438,7 @@ class PlayPurchaseRetryTest {
         runCurrent()
 
         assertEquals("no second grant attempt", 1, rig.uploads().size)
-        assertEquals(1, rig.play.acknowledgeCalls().size)
+        assertEquals("finishing only is tried again while Play lists it unfinished", 2, rig.play.acknowledgeCalls().size)
     }
 
     @Test
@@ -482,6 +483,102 @@ class PlayPurchaseRetryTest {
 
         assertEquals(2, rig.uploads().size)
         assertEquals(listOf("acknowledge:tok-1"), rig.play.acknowledgeCalls())
+    }
+
+    // ------------------------------------------------------------------
+    // Fix round 1, M-2 / M-7: finishing goes on while Play lists it unfinished
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a stale ITEM_NOT_OWNED does not strand an applied purchase`() = rigTest { rig ->
+        rig.bootstrap()
+        startObserving(rig)
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        rig.transport.enqueue(200, applied(weekly, "tok-1"))
+        // Play's cache: "not owned" — yet it still lists the purchase unacknowledged.
+        rig.play.acknowledgeAnswers += BillingResponseCode.ITEM_NOT_OWNED
+        rig.buy(weekly, bought)
+
+        rig.connector.onForeground()
+        runCurrent()
+
+        assertEquals("acknowledged on the next sweep, no upload", 2, rig.play.acknowledgeCalls().size)
+        assertEquals(1, rig.uploads().size)
+        assertTrue(rig.play.owned[ProductType.SUBS]!!.single().isAcknowledged)
+    }
+
+    @Test
+    fun `an applied purchase is still finished after the 3-day window, without spinning`() = rigTest { rig ->
+        rig.bootstrap()
+        startObserving(rig)
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        rig.transport.enqueue(200, applied(weekly, "tok-1"))
+        repeat(200) { rig.play.acknowledgeAnswers += BillingResponseCode.DEVELOPER_ERROR }
+        rig.buy(weekly, bought)
+
+        advanceTimeBy(PlayBillingConnector.ACK_WINDOW_MS + 3_600_000)
+        runCurrent()
+        val attempts = rig.play.acknowledgeCalls().size
+        assertTrue("backed off, not a busy loop ($attempts)", attempts in 20..60)
+        assertEquals("never given up while applied", PurchaseRecord.State.APPLIED, ledgerRecord(rig, "tok-1")?.state)
+
+        rig.play.acknowledgeAnswers.clear()
+        rig.connector.onForeground()
+        runCurrent()
+        assertEquals(PurchaseRecord.State.FINISHED, ledgerRecord(rig, "tok-1")?.state)
+        assertEquals("no upload ever again", 1, rig.uploads().size)
+    }
+
+    @Test
+    fun `a pack the server acknowledged is consumed whatever the local record says`() = rigTest { rig ->
+        rig.bootstrap()
+        // Our uploads failed until the window passed; meanwhile the server applied
+        // the pack from Google's notification and acknowledged it.
+        rig.ledger.put(
+            PurchaseLedger.key("tok-1"),
+            PurchaseRecord(tokens, PurchaseRecord.State.GIVEN_UP, firstSeenAtMs = 0, lastError = PlayBillingConnector.ACK_WINDOW_PASSED),
+        )
+        rig.ledger.put(
+            PurchaseLedger.key("tok-2"),
+            PurchaseRecord(tokens, PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = 0, failures = 4, retryAtMs = 3_600_000),
+        )
+        rig.play.own(ProductType.INAPP, FakePlayStore.purchase(tokens, "tok-1", acknowledged = true))
+        rig.play.own(ProductType.INAPP, FakePlayStore.purchase(tokens, "tok-2", acknowledged = true))
+
+        rig.connector.startObserving()
+        runCurrent()
+
+        assertEquals(listOf("consume:tok-1", "consume:tok-2"), rig.play.consumeCalls())
+        assertEquals("acknowledged means applied: no upload", 0, rig.uploads().size)
+    }
+
+    @Test
+    fun `a pass an older SDK acknowledged is left alone`() = rigTest { rig ->
+        // SDK <= 1.4.1 acknowledged non-renewing passes. Consuming one now would make
+        // it unrestorable, and re-uploading it could grant it again.
+        rig.bootstrap()
+        rig.play.own(ProductType.INAPP, FakePlayStore.purchase(ServerFixtures.PASS, "tok-old", acknowledged = true))
+
+        rig.connector.startObserving()
+        runCurrent()
+
+        assertTrue(rig.play.consumeCalls().isEmpty())
+        assertEquals(0, rig.uploads().size)
+    }
+
+    @Test
+    fun `a pass this SDK applied is consumed even once the server acknowledged it`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.ledger.put(PurchaseLedger.key("tok-pass"), PurchaseRecord(ServerFixtures.PASS, PurchaseRecord.State.APPLIED, firstSeenAtMs = 0))
+        rig.play.own(ProductType.INAPP, FakePlayStore.purchase(ServerFixtures.PASS, "tok-pass", acknowledged = true))
+
+        rig.connector.startObserving()
+        runCurrent()
+
+        assertEquals(listOf("consume:tok-pass"), rig.play.consumeCalls())
+        assertEquals(0, rig.uploads().size)
     }
 
     @Test

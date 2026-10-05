@@ -271,36 +271,71 @@ class PlayBillingConnector internal constructor(
         scheduleTimer(notBeforeMs)
     }
 
-    /** One purchase Play lists as PURCHASED: finish, upload or skip it, per its record. */
+    /**
+     * One purchase Play lists as PURCHASED: finish, upload or skip it.
+     *
+     * Play's own state decides first (fix round 1, M-2) — finishing goes on
+     * for as long as Play lists a purchase unfinished, whatever the local
+     * record says, because a record can be wrong (a stale ITEM_NOT_OWNED
+     * marked it finished; its window passed while only Play was left to tell):
+     *  - acknowledged consumable: only the server's acknowledge backstop
+     *    acknowledges one, and only after applying it — consume it, no upload;
+     *  - acknowledged pass (`non_renewing_subscription`): consume it only when
+     *    the ledger says this SDK applied it (M-7: a pass SDK ≤ 1.4.1
+     *    acknowledged has no record and is left alone — consuming it would make
+     *    it unrestorable, and re-uploading it could grant it again);
+     *  - anything else acknowledged: done;
+     *  - unacknowledged and applied (record APPLIED or FINISHED): finish only,
+     *    every sweep, no window — it costs no server call and no Play
+     *    Integrity token, and giving up would let Google refund an applied sale;
+     *  - unacknowledged, not applied: upload, within the backoff and Play's
+     *    3-day window; rejected for good or past the window: left for Google
+     *    to refund.
+     */
     private suspend fun processListed(purchase: Purchase, key: String) {
         var applied = false
         processing.withLock {
             val now = nowMs()
-            if (!needsFinishing(purchase)) {
-                // Finished elsewhere (e.g. acknowledged by the server): nothing to do.
-                ledger.get(key)?.takeIf { it.isPending }?.let { ledger.remove(key) }
+            val record = ledger.get(key)
+            val terminal = record?.state == PurchaseRecord.State.GIVEN_UP &&
+                record.lastError in ReceiptVerdict.TERMINAL_ERRORS
+            val appliedBefore = record?.state == PurchaseRecord.State.APPLIED ||
+                record?.state == PurchaseRecord.State.FINISHED
+            if (purchase.isAcknowledged) {
+                val consumeNow = when (productTypeOf(purchase)) {
+                    SalesProduct.TYPE_CONSUMABLE -> !terminal
+                    SalesProduct.TYPE_NON_RENEWING_SUBSCRIPTION -> appliedBefore
+                    else -> false
+                }
+                if (!consumeNow) {
+                    // Finished (or, for an older SDK's pass, left as it was): nothing to do.
+                    record?.takeIf { it.isPending }?.let { ledger.remove(key) }
+                    return@withLock
+                }
+                finishAndRecord(purchase, key, (record ?: newRecord(purchase, now)).copy(state = PurchaseRecord.State.APPLIED))
+                // Applied without this device's upload (the server's notification
+                // path): the user's balance here is stale until refreshed.
+                applied = !appliedBefore
                 return@withLock
             }
-            val record = ledger.get(key)
-                ?: PurchaseRecord(productIdOf(purchase), PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = now)
-                    .also { ledger.put(key, it) }
-            when (record.state) {
-                PurchaseRecord.State.GIVEN_UP, PurchaseRecord.State.FINISHED -> return@withLock
-                PurchaseRecord.State.APPLIED -> {
-                    if (windowPassed(record, now)) return@withLock giveUp(key, record, ACK_WINDOW_PASSED)
-                    // Only Play is left to tell — no server call, no Play
-                    // Integrity token — so every sweep tries, backoff or not.
-                    finishAndRecord(purchase, key, record)
-                }
+            val current = record ?: newRecord(purchase, now).also { ledger.put(key, it) }
+            when (current.state) {
+                PurchaseRecord.State.GIVEN_UP -> return@withLock
+                PurchaseRecord.State.APPLIED, PurchaseRecord.State.FINISHED ->
+                    // Only Play is left to tell — every sweep tries, backoff or not.
+                    finishAndRecord(purchase, key, current.copy(state = PurchaseRecord.State.APPLIED))
                 PurchaseRecord.State.NOT_APPLIED -> {
-                    if (windowPassed(record, now)) return@withLock giveUp(key, record, ACK_WINDOW_PASSED)
-                    if (record.retryAtMs > now) return@withLock
-                    applied = uploadAndRecord(purchase, key, record) is Upload.Applied
+                    if (windowPassed(current, now)) return@withLock giveUp(key, current, ACK_WINDOW_PASSED)
+                    if (current.retryAtMs > now) return@withLock
+                    applied = uploadAndRecord(purchase, key, current) is Upload.Applied
                 }
             }
         }
         if (applied) onObservedPurchaseApplied?.invoke()
     }
+
+    private fun newRecord(purchase: Purchase, now: Long) =
+        PurchaseRecord(productIdOf(purchase), PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = now)
 
     // ------------------------------------------------------------------
     // Products
@@ -818,13 +853,11 @@ class PlayBillingConnector internal constructor(
         return purchase.products.any { catalog[it]?.isConsumedOnPlay == true }
     }
 
-    /**
-     * Still needs acknowledging or consuming. A consumable Play lists as
-     * acknowledged (by the server's backstop acknowledge, say) still needs
-     * its consume, or the same pack can never be bought again.
-     */
-    private fun needsFinishing(purchase: Purchase): Boolean =
-        !purchase.isAcknowledged || isConsumedOnPlay(purchase)
+    /** The admin's product type for [purchase] (from the catalog), or null when unknown. */
+    private fun productTypeOf(purchase: Purchase): String? {
+        val catalog = client.configuredProducts.associateBy { it.productId }
+        return purchase.products.firstNotNullOfOrNull { catalog[it]?.type }
+    }
 
     private fun productIdOf(purchase: Purchase): String = purchase.products.firstOrNull() ?: ""
 
@@ -856,8 +889,11 @@ class PlayBillingConnector internal constructor(
     private fun reschedule() {
         if (!observing || shutDown) return
         val pending = ledger.all().values.filter { it.isPending }
-        val next = pending.minOfOrNull { minOf(it.retryAtMs, it.firstSeenAtMs + ACK_WINDOW_MS) }
-            ?.let { maxOf(it, notBeforeMs) }
+        val next = pending.minOfOrNull {
+            // A not-applied record gives up at its window end, on time; an
+            // applied one never gives up (M-2), so its window caps nothing.
+            if (it.state == PurchaseRecord.State.NOT_APPLIED) minOf(it.retryAtMs, it.firstSeenAtMs + ACK_WINDOW_MS) else it.retryAtMs
+        }?.let { maxOf(it, notBeforeMs) }
         synchronized(timerLock) {
             timerJob?.cancel()
             timerJob = null
