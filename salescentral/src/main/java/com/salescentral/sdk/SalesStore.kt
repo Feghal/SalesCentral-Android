@@ -57,6 +57,15 @@ class SalesStore(val client: SalesClient) {
     internal var foregroundHook: (() -> Unit)? = null
 
     /**
+     * Run after every successful [bootstrap] that is not analytics-only — the
+     * SDK's own `start()` one and an app's later `store.bootstrap()` refresh
+     * alike. [SalesCentral] points it at the Play purchase observer (fix round
+     * 1, I-2): if `start()`'s bootstrap failed, the retry machinery still comes
+     * up on the next bootstrap that succeeds. Idempotent on the observer side.
+     */
+    internal var onBootstrapped: (() -> Unit)? = null
+
+    /**
      * True once a user has actually been established (a successful bootstrap).
      * Stays false after an offline failure so [ensureBootstrapped] retries.
      */
@@ -122,6 +131,7 @@ class SalesStore(val client: SalesClient) {
                     foregroundHook?.invoke()
                     refreshSubscription()
                 }
+                onBootstrapped?.invoke()
             }
             sessionTracker.start()
         } catch (e: SalesError) {

@@ -211,6 +211,9 @@ object SalesCentral {
             // Every return to the foreground re-sweeps Play's purchases: ones
             // that completed while the app was away, and retries that are due.
             store.foregroundHook = { billing.onForeground() }
+            // Any successful bootstrap starts the observer and its retries —
+            // the app's own store.bootstrap() refreshes too, not only start()'s.
+            store.onBootstrapped = { billing.startObserving() }
             _client = client
             _billing = billing
             _store = store

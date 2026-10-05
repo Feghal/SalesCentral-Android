@@ -136,6 +136,15 @@ class PlayBillingConnector internal constructor(
     }
 
     /**
+     * A user exists, so uploads can work: make sure the retry machinery runs
+     * (fix round 1, I-2) — also when no bootstrap through the store succeeded
+     * (the user came from a bare `ensureUser`, a paywall refresh).
+     */
+    private fun startObservingIfSignedIn() {
+        if (!observing && client.currentUser != null) startObserving()
+    }
+
+    /**
      * The app came back to the foreground: sweep again, for purchases that
      * completed while it was away (a pending payment approved, a purchase on
      * another surface) and for retries that are due. Wired by [SalesCentral]
@@ -493,6 +502,7 @@ class PlayBillingConnector internal constructor(
                 else -> uploadAndRecord(purchase, key, record)
             }
         }
+        startObservingIfSignedIn()
         reschedule()
         return when (upload) {
             is Upload.Applied -> {

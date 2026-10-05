@@ -428,6 +428,26 @@ class PlayPurchaseRetryTest {
     }
 
     @Test
+    fun `a purchase made before observing started is still retried while the app runs`() = rigTest { rig ->
+        // No start() bootstrap succeeded (say both launch attempts failed), but a
+        // user exists — the app refreshed through store.bootstrap() / ensureUser.
+        rig.bootstrap()
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        rig.transport.enqueue(200, notApplied("verification_failed", weekly, "tok-1"))
+
+        val thrown = runCatching { rig.buy(weekly, bought) }.exceptionOrNull()
+        assertTrue(thrown is SalesError.ReceiptUpload)
+
+        rig.transport.enqueue(200, applied(weekly, "tok-1"))
+        advanceTimeBy(PlayBillingConnector.RETRY_BACKOFF_MS[0] + 1)
+        runCurrent()
+
+        assertEquals(2, rig.uploads().size)
+        assertEquals(listOf("acknowledge:tok-1"), rig.play.acknowledgeCalls())
+    }
+
+    @Test
     fun `nothing is swept before observing starts`() = rigTest { rig ->
         rig.connector.onForeground()
         runCurrent()

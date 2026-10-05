@@ -124,6 +124,38 @@ class SalesStoreRefreshSubscriptionTest {
     }
 
     @Test
+    fun `every successful bootstrap starts the Play purchase observer, not only start()'s`() = runTest {
+        // Fix round 1, I-2: GO AI refreshes through store.bootstrap(); if start()'s own
+        // bootstrap failed, the retry machinery must still come up on the next success.
+        val transport = FakeTransport()
+        val store = SalesStore(TestFixtures.client(transport))
+        var observerStarts = 0
+        store.onBootstrapped = { observerStarts++ }
+
+        transport.enqueueNetworkFailure()
+        store.bootstrap(UserContext())
+        assertEquals("a failed bootstrap starts nothing", 0, observerStarts)
+
+        transport.enqueue(200, TestFixtures.bundleJson())
+        transport.enqueue(200, freeSubscription)
+        store.bootstrap(UserContext())
+        assertEquals(1, observerStarts)
+    }
+
+    @Test
+    fun `an analytics-only bootstrap does not start the Play purchase observer`() = runTest {
+        val transport = FakeTransport()
+        val store = SalesStore(TestFixtures.client(transport))
+        var observerStarts = 0
+        store.onBootstrapped = { observerStarts++ }
+        transport.enqueue(200, TestFixtures.bundleJson(extras = """, "analyticsOnly": true"""))
+
+        store.bootstrap(UserContext())
+
+        assertEquals(0, observerStarts)
+    }
+
+    @Test
     fun `a subscription in billing retry reaches the store with its status`() = runTest {
         // GO AI's one-subscription guard reads subscription.status == "billing_retry"
         // (account hold on Play). The server's currentSubscription answer, as
