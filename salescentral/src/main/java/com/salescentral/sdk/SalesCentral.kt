@@ -390,16 +390,17 @@ object SalesCentral {
     /**
      * Drive Google Play's purchase dialog, upload the receipt to your
      * SalesCentral backend, apply effects on the user, acknowledge the
-     * purchase so Google doesn't auto-refund it, and refresh the shared
-     * [SalesStore] so UI sees the new state immediately.
+     * purchase once the server applied it so Google doesn't auto-refund it,
+     * and refresh the shared [SalesStore] so UI sees the new state immediately.
      *
-     * Throws on network errors or backend rejection
-     * (e.g. `product_not_registered`). UI should branch on the returned
-     * [PurchaseResult] for normal flow outcomes and catch for retryable
-     * failures — and catch [SalesError.ReceiptUpload] separately: it is the
-     * one thrown failure where Play has already charged the user (the
-     * receipt upload failed afterwards); the SDK re-uploads it on its own,
-     * see that error's doc, so the copy must not read as "nothing happened".
+     * UI should branch on the returned [PurchaseResult] for normal flow
+     * outcomes ([PurchaseResult.NotEntitled]: rejected for good, left for
+     * Google to refund) and catch for failures — and catch
+     * [SalesError.ReceiptUpload] separately: it is the one thrown failure
+     * where Play has already charged the user (the upload failed, or the
+     * server could not apply the receipt yet — `e.code` says why, e.g.
+     * `product_not_registered`); the SDK re-uploads it on its own, see that
+     * error's doc, so the copy must not read as "nothing happened".
      *
      * [offerToken] selects a specific subscription offer; when null the
      * product's first offer is used.
@@ -452,8 +453,7 @@ object SalesCentral {
      * }
      * ```
      *
-     * NOTE: the current SalesCentral backend sends via APNs only — FCM
-     * sending is a pending backend feature; the token is stored either way.
+     * The server sends push campaigns to the stored token through FCM.
      */
     suspend fun registerPushToken(token: String) {
         val client = shared

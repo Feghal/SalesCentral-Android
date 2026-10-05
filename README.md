@@ -18,8 +18,9 @@ FCM push) requires the app's **Google Play credentials on the server**:
 admin → App Detail → Settings → **Google Play (Android)** card. Paste the
 Android package name and a GCP **service-account key JSON** granted:
 
-1. **Play Console API access** (Play Console → Users and permissions) —
-   validates purchases via the Play Developer API,
+1. **Play Console API access** (Play Console → Users and permissions; the
+   server's `docs/DEPLOYMENT.md` lists the permissions) — validates purchases
+   via the Play Developer API,
 2. **Play Integrity API** (enabled on the same Google Cloud project) —
    device attestation,
 3. **Firebase Cloud Messaging API** — push (the key's `project_id`
@@ -32,8 +33,8 @@ include `"playIntegrity": true`, which switches the SDK to
 **Without** that server config, an Android app still works but runs as a
 **sandbox identity** (like the iOS Simulator): play-money credits,
 excluded from production analytics, and Play purchases are rejected —
-the SDK leaves rejected purchases unacknowledged, so Google auto-refunds
-them after 3 days and no money is silently kept.
+the SDK acknowledges a purchase only once the server applied it, so Google
+auto-refunds a rejected one after 3 days and no money is silently kept.
 
 ### Analytics-only
 
@@ -84,7 +85,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.4.1")
+    implementation("com.github.Feghal:SalesCentral-Android:1.4.2")
 }
 ```
 
@@ -222,10 +223,16 @@ suspend fun buy(activity: Activity, product: ProductDetails) {
             is PurchaseResult.UserCancelled -> {}
             is PurchaseResult.Pending -> showPendingHint()
             is PurchaseResult.Unverified -> showError(result.reason)
-            is PurchaseResult.NotEntitled -> showPaywall(result.reason) // nothing granted
+            // Rejected for good (e.g. expired): nothing granted; left
+            // unacknowledged, so Google refunds any charge within 3 days.
+            is PurchaseResult.NotEntitled -> showPaywall(result.reason)
         }
+    } catch (e: SalesError.ReceiptUpload) {
+        // Charged, not applied yet (offline, or the server could not apply
+        // it yet — e.code says why). The SDK keeps retrying; say so.
+        showPaymentWillApply()
     } catch (e: SalesError) {
-        showError(e.message)
+        showError(e.message) // before Play charged anything
     }
 }
 
@@ -242,11 +249,22 @@ there is not acceptable. A fetch that failed or came back empty is not
 cached either; the next call retries.
 
 `purchase()` drives the Play dialog, uploads the receipt, applies effects,
-**acknowledges the purchase only after the server accepts it** (Google
-auto-refunds unacknowledged purchases — the safety analog of iOS finishing
-a transaction only after upload), and refreshes the shared store. You never
-touch `BillingClient` yourself. Consumables (admin type `consumable`) are
-consumed instead of acknowledged so they can be repurchased.
+**acknowledges the purchase only once the server applied it** (`ok: true` for
+that receipt — Google auto-refunds an unacknowledged purchase after 3 days,
+the safety analog of iOS finishing a transaction only after upload), and
+refreshes the shared store. You never touch `BillingClient` yourself.
+Register subscriptions in the admin as `auto_renewable_subscription`;
+consumables (`consumable`) and passes (`non_renewing_subscription`) are
+consumed instead of acknowledged so they can be bought again.
+
+**Unfinished purchases are retried for you** (1.4.2): one the server has not
+applied yet, or one Play refused to acknowledge, is retried on every return
+to the foreground, when the network comes back, and on a backoff timer while
+the app runs (30 s, 2 min, 10 min, 30 min, 1 h, then every 2 h), and at the
+next launch — until Play's 3-day acknowledgement window ends. A purchase
+completed while the app was away (a pending payment approved) is picked up
+on the next foreground. A rejection that can never apply (expired, revoked)
+is not retried; Google refunds it.
 
 **Read what a product grants** — for paywall benefit rows, without
 hard-coding them:
@@ -325,7 +343,7 @@ Top-level facade (`SalesCentral.…`):
 | `loadProducts()` / `loadProduct(id)` / `reloadProducts()` | Play `ProductDetails` for the SKUs the admin registered. No identifiers in app code. |
 | `paywall.loadProducts()` | Products for one paywall, filtered + ordered by `paywall.productIds`. |
 | `loggingEnabled` | Toggle SDK logging (logcat tag `SalesCentral`; on by default in debuggable builds). |
-| `purchase(activity, product)` / `purchase(activity, productId)` | End-to-end purchase: dialog → upload → acknowledge → store refresh. |
+| `purchase(activity, product)` / `purchase(activity, productId)` | End-to-end purchase: dialog → upload → acknowledge (once applied) → store refresh. |
 | `store` | Shared `SalesStore` with `StateFlow`s for UI. |
 | `store.products` / `store.effects(productId)` | Registered catalog as `List<SalesProduct>` with typed `List<ProductEffect>`. |
 | `store.refreshSubscription()` | Cheap re-pull of subscription + premium. Auto-fires on app foreground. |
@@ -395,8 +413,8 @@ class MyMessagingService : FirebaseMessagingService() {
 ```
 
 The token and the current notification permission are stored on the user
-record. (Sending to FCM is a pending backend feature — see the table at
-the top.)
+record; the server sends push campaigns through FCM (HTTP v1), using the
+Firebase project of the service-account key (see "Backend setup").
 
 ## Error handling
 
@@ -421,9 +439,13 @@ is identical to the [Swift README](../swift/README.md#error-handling).
 
 One Android-only subtype: `SalesError.ReceiptUpload` (1.4.0+) is what
 `SalesCentral.purchase()` throws when Google Play completed the purchase but
-the receipt upload failed. The user IS charged in that case — the SDK leaves
-the purchase unacknowledged and re-uploads it on the next launch (or refunds
-happen automatically after ≈3 days unacknowledged) — so branch on it before
+the server has not applied it: the upload failed, or (1.4.2) the server
+answered without applying it for a reason a retry can fix — then `e.cause`
+is a `SalesError.ReceiptNotApplied` and `e.code` its code
+(`verification_failed`, `product_not_registered`, …). The user IS charged in
+that case — the SDK leaves the purchase unacknowledged and keeps re-uploading
+it while the app runs (see "Unfinished purchases are retried for you"); if it
+is never applied, Google refunds it after ≈3 days — so branch on it before
 `Network` / `Http` and tell the user their payment will be applied
 automatically rather than that nothing happened. `e.cause` is the original
 error; `e.code` / `e.isClientError` read through to it.
@@ -442,13 +464,14 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (114)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (203)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 
 Requires JDK 17+ and an Android SDK (platform 37 — AGP downloads it on first build when
-the SDK licence is accepted). The unit tests inject a
-`FakeTransport`, so no device or network is needed.
+the SDK licence is accepted). The unit tests inject a `FakeTransport` (the
+server), a `FakePlayStore` / fake `BillingClient` (Google Play) and a fake
+`IntegrityManager` (Play Integrity), so no device or network is needed.
 
 ## License
 

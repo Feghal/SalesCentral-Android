@@ -35,9 +35,9 @@ interface TokenStore {
     fun clearClientId() {}
 
     /**
-     * Read/persist the device-attestation key id registered with the server.
-     * Dormant until the backend supports an Android attestation scheme
-     * (Play Integrity); mirrors the iOS App Attest keyId slot.
+     * Read/persist the device-attestation key id registered with the server
+     * (Play Integrity, when `"playIntegrity": true`); mirrors the iOS App
+     * Attest keyId slot.
      */
     fun readAttestKeyId(): String? = null
     fun writeAttestKeyId(id: String) {}

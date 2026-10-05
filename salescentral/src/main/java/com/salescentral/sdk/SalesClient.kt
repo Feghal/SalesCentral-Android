@@ -495,9 +495,10 @@ class SalesClient(
      *
      * On Android each receipt string is the JSON envelope produced by the
      * Play Billing connector (`platform: "google_play"`, purchaseToken,
-     * originalJson, signature, …). NOTE: the current SalesCentral backend
-     * validates Apple receipts only — see the README's "Backend support"
-     * section for the state of Google Play validation.
+     * originalJson, signature, …), which the server verifies with the Play
+     * Developer API. The answer is HTTP 200 per processed upload; whether
+     * each receipt was applied is in `applied[].ok` — check it, as
+     * `PlayBillingConnector` does, before treating a purchase as granted.
      */
     suspend fun applyReceipts(receipts: List<String>): ApplyResult {
         guardTransactionsAllowed("applyReceipts")

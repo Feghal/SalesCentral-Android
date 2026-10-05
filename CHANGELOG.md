@@ -4,6 +4,108 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.4.2] - 2026-10-05
+
+Google Play sales made correct. Every existing call site keeps compiling;
+"Changed" lists what an app that branches on purchase outcomes should
+re-read.
+
+### Fixed
+- **Subscriptions can be listed and sold.** The server sends a
+  subscription's type as `auto_renewable_subscription`, but the SDK only
+  recognised `"subscription"`, a value the server never sends. Every
+  subscription was asked for as a one-time product, Play returned nothing,
+  and `purchase(activity, id)` threw `product_not_found`. Products are now
+  queried by the server's real types: `auto_renewable_subscription` as a
+  subscription; `consumable`, `non_consumable` and
+  `non_renewing_subscription` as one-time products; an unknown type under
+  both. `"subscription"` still works.
+- **A purchase is acknowledged or consumed only when the server applied
+  it.** The server answers HTTP 200 even when it did not apply the receipt
+  (`ok: false` per receipt). The SDK used to acknowledge or consume on any
+  200: a token pack rejected with `verification_failed` was consumed (paid
+  for, never credited, never refundable), and a rejected subscription was
+  acknowledged, which cancels Google's 3-day automatic refund. Now only
+  `ok: true` finishes a purchase. A rejection that can never apply
+  (`expired_transaction`, `revoked_transaction`, `invalid_transaction`,
+  `invalid_receipt`) is left unacknowledged, so Google refunds it. Any other
+  (`verification_failed`, `product_not_registered`, `pending_transaction`,
+  identity and ownership codes, unknown codes) is left unacknowledged and
+  retried.
+- **Unfinished purchases are retried while the app runs, not only at the
+  next launch.** A sweep of Play's purchase list runs on launch, on every
+  return to the foreground, as soon as the network returns after a network
+  failure, and on a backoff timer (30 s, 2 min, 10 min, 30 min, 1 h, then
+  every 2 h). It stops when Play's 3-day acknowledgement window has passed.
+  What it knows survives process death: a purchase the server already
+  applied is only acknowledged (no second upload), a rejection for good is
+  never uploaded again. The server is idempotent on the transaction id, so a
+  retry never grants twice. A sweep that cannot reach Play, or cannot list
+  its purchases, waits out the same backoff; only a network failure (not a
+  Play Integrity quota) is retried as soon as the network returns.
+- **Play's answer to acknowledge / consume is checked.** It used to be
+  dropped. A transient refusal is retried at once (3 attempts in all), and
+  any refusal again by the retry loop; a purchase the server applied still
+  reports `Success`.
+- **A token pack acknowledged by someone else is still consumed**, so the
+  same pack can be bought again. A subscription the server reports it
+  acknowledged itself (its new acknowledge backstop, `acknowledged: true` on
+  the receipt's result) is not acknowledged a second time.
+- **Connecting to Play never hangs.** A disconnect before setup finished, or
+  no answer within 15 s, now fails the attempt instead of blocking every
+  later product load and purchase. The client also turns on Play's automatic
+  service reconnection.
+- **An OK from Play with no purchase in it no longer hangs `purchase()`**
+  (and every purchase after it).
+- **A failed Play query on the "already owned" path is reported as
+  `SalesError.Network`**, not as `NotEntitled("already_owned_purchase_not_found")`.
+- **A Play Integrity error no longer replaces the device key.** Any failure
+  to sign used to discard the key and register a new one (two more integrity
+  tokens, a new device record, then a forced session re-mint), whether the
+  device was offline, over quota or had an outdated Play Store. The key is
+  now kept; only the server saying it does not know the key replaces it.
+  Google's transient Play Integrity errors are retried twice on the same
+  request. The error message now names the Play Integrity code
+  (`play_integrity: TOO_MANY_REQUESTS (-8): …`).
+- **Asserted calls take turns.** One attested call at a time, from signing
+  until the server answers, and identical `createOrFetchUser` calls (start-up
+  bootstrap, refreshes, paywall cache misses) share one request: fewer Play
+  Integrity tokens, and no token-mismatch re-mint races.
+- **`start()` names why bootstrap failed.** It said "likely offline" for
+  every failure; now only a network error says that.
+- `SalesCentral.reset()` releases the Play connection; a later
+  `configure()` no longer leaves a second purchase listener running.
+
+### Added
+- `AppliedReceipt.acknowledged`: true when the server acknowledged the Play
+  purchase itself; null when it did not say.
+- `SalesError.ReceiptNotApplied(reason)`: the cause of a `ReceiptUpload`
+  when the server answered but did not apply the receipt; `code` reads
+  through to the server's code.
+- `AttestKeyInvalidatedException`: for a custom `DeviceAttestService` whose
+  hardware key is gone; the only signing failure that replaces the key.
+- `SalesProduct.TYPE_AUTO_RENEWABLE_SUBSCRIPTION`, `TYPE_CONSUMABLE`,
+  `TYPE_NON_CONSUMABLE`, `TYPE_NON_RENEWING_SUBSCRIPTION`: the server's
+  product types.
+
+### Changed
+- **`PurchaseResult.NotEntitled` now means a rejection for good, and the
+  purchase is left unacknowledged** (Google refunds it within 3 days). It
+  used to be acknowledged first, and also covered `product_not_registered`.
+- **A rejection a retry can fix now throws `SalesError.ReceiptUpload`**
+  with a `ReceiptNotApplied` cause, instead of returning `NotEntitled`. As
+  before, the user is charged and the SDK keeps retrying; Google refunds it
+  if it is never applied. So does an answer with no per-receipt result
+  (`no_receipt_result`), which used to return `Success`.
+- A `non_renewing_subscription` purchase is consumed, not acknowledged, so a
+  pass can be bought again.
+- The SDK stores unfinished-purchase state in
+  `<package>.centralSales.purchases` (app-private, hashed purchase tokens,
+  pruned after 4 days).
+- Internal: `SalesClient.claimTransaction` / `unclaimTransaction` /
+  `uploadObservedTransaction` are gone (purchase processing lives in
+  `PlayBillingConnector`).
+
 ## [1.4.1] - 2026-09-12
 
 Three fixes from the consuming app's P1 phase review. No signature changes;
