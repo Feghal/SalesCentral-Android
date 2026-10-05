@@ -3,6 +3,7 @@ package com.salescentral.sdk
 import com.android.billingclient.api.BillingClient.BillingResponseCode
 import com.android.billingclient.api.Purchase
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -19,6 +20,7 @@ import kotlinx.coroutines.test.TestScope
  * process restart: the same device (Play's purchases) and the same app data
  * (the SDK's purchase ledger), a brand-new connector and client.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class BillingTestRig(
     private val test: TestScope,
     val ledger: PurchaseLedger = InMemoryPurchaseLedger(),

@@ -3,6 +3,7 @@ package com.salescentral.sdk
 import android.app.Activity
 import com.android.billingclient.api.BillingClient.BillingResponseCode
 import com.android.billingclient.api.BillingClient.ProductType
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -17,6 +18,7 @@ import org.junit.Test
  * already holds charges nothing, and the SDK uploads the purchase Play has
  * and acknowledges it (since 1.4.2: only when the server applied it).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class PlayPurchaseFlowTest {
 
     private val weekly = ServerFixtures.WEEKLY

@@ -13,6 +13,7 @@ import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
 import com.android.billingclient.api.QueryProductDetailsParams
+import com.android.billingclient.api.QueryProductDetailsResult
 import com.android.billingclient.api.QueryPurchasesParams
 import com.android.billingclient.api.UnfetchedProduct
 import com.android.billingclient.api.acknowledgePurchase
@@ -186,7 +187,9 @@ internal class BillingClientPlayStore internal constructor(
             )
             .build()
         val deferred = CompletableDeferred<ProductQueryResult>()
-        billingClient.queryProductDetailsAsync(params) { billingResult, result ->
+        // `result` typed nullable on purpose: the library annotates it non-null,
+        // but a failed query is not worth a crash if Play ever hands back none.
+        billingClient.queryProductDetailsAsync(params) { billingResult, result: QueryProductDetailsResult? ->
             deferred.complete(
                 ProductQueryResult(
                     billingResult = billingResult,

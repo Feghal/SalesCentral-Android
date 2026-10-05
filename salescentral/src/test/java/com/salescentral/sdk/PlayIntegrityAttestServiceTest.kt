@@ -45,6 +45,8 @@ class PlayIntegrityAttestServiceTest {
         Tasks.forResult(
             object : IntegrityTokenResponse() {
                 override fun token(): String = value
+
+                @Suppress("OVERRIDE_DEPRECATION")
                 override fun showDialog(activity: Activity, requestCode: Int): Task<Int> = Tasks.forResult(0)
             },
         )

@@ -3,6 +3,7 @@ package com.salescentral.sdk
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClient.BillingResponseCode
 import com.android.billingclient.api.Purchase
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -15,6 +16,7 @@ import org.junit.Test
  * [PlayBillingConnector] driven end to end through [FakePlayStore] (Play) and
  * [FakeTransport] (the SalesCentral server).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class PlayBillingConnectorTest {
 
     private val weekly = ServerFixtures.WEEKLY

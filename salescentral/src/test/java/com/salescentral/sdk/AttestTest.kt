@@ -1,6 +1,7 @@
 package com.salescentral.sdk
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,6 +29,7 @@ import java.util.Collections
  * `401 unknown_attest_key` replaces it, or a [DeviceAttestService] that
  * throws [AttestKeyInvalidatedException] for a hardware key it lost.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AttestTest {
 
     /** A [DeviceAttestService] that signs (or fails) as scripted and counts what it is asked. */

@@ -3,6 +3,7 @@ package com.salescentral.sdk
 import com.android.billingclient.api.BillingClient.BillingResponseCode
 import com.android.billingclient.api.BillingClient.ProductType
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -24,6 +25,7 @@ import org.junit.Test
  * the purchase isn't automatically refunded"; "call queryPurchasesAsync() in
  * your app's onResume()" (developer.android.com/google/play/billing/integrate).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class PlayPurchaseRetryTest {
 
     private val weekly = ServerFixtures.WEEKLY

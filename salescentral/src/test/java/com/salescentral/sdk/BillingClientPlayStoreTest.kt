@@ -34,6 +34,7 @@ import com.android.billingclient.api.PurchasesResponseListener
 import com.android.billingclient.api.PurchasesUpdatedListener
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -48,9 +49,11 @@ import org.junit.Test
  * acknowledge / consume answers reach the connector instead of being dropped
  * (audit I3).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class BillingClientPlayStoreTest {
 
     /** A BillingClient whose connection and finish answers the test scripts. */
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     private class FakeBillingClient : BillingClient() {
         var ready = false
         var connects = 0
