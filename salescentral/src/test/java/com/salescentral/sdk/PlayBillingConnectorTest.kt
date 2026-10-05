@@ -1,5 +1,6 @@
 package com.salescentral.sdk
 
+import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClient.BillingResponseCode
 import com.android.billingclient.api.Purchase
 import kotlinx.coroutines.test.runTest
@@ -32,6 +33,54 @@ class PlayBillingConnectorTest {
         assertEquals("u1", bought.accountIdentifiers?.obfuscatedAccountId)
         assertEquals(Purchase.PurchaseState.PENDING, FakePlayStore.purchase(weekly, "tok-2", state = 4).purchaseState)
     }
+
+    // ------------------------------------------------------------------
+    // Products: the Play query type comes from the server's product type (B1)
+    // ------------------------------------------------------------------
+
+    /** A connector over a client that absorbed the server's real catalog (plus [moreProducts]). */
+    private suspend fun catalogConnector(vararg moreProducts: String): Pair<PlayBillingConnector, FakePlayStore> {
+        val transport = FakeTransport()
+        val client = TestFixtures.client(transport)
+        transport.enqueue(200, ServerFixtures.bundleWithProducts(*moreProducts))
+        client.ensureUser()
+        val play = FakePlayStore()
+        return PlayBillingConnector(play, client) to play
+    }
+
+    @Test
+    fun `loadProducts asks Play for the subscription as SUBS and the one-time products as INAPP`() = runTest {
+        val (connector, play) = catalogConnector()
+
+        connector.loadProducts(listOf(ServerFixtures.WEEKLY, ServerFixtures.TOKENS, ServerFixtures.LIFETIME, ServerFixtures.PASS))
+
+        assertEquals(
+            listOf(
+                BillingClient.ProductType.SUBS to listOf(ServerFixtures.WEEKLY),
+                BillingClient.ProductType.INAPP to listOf(ServerFixtures.TOKENS, ServerFixtures.LIFETIME, ServerFixtures.PASS),
+            ),
+            play.productQueries,
+        )
+    }
+
+    @Test
+    fun `a product of a type the SDK does not know is asked for as both`() = runTest {
+        val (connector, play) = catalogConnector("""{ "productId": "x.future", "type": "something_new", "effects": [] }""")
+
+        connector.loadProducts(listOf(ServerFixtures.WEEKLY, "x.future", ServerFixtures.TOKENS))
+
+        assertEquals(
+            listOf(
+                BillingClient.ProductType.SUBS to listOf(ServerFixtures.WEEKLY, "x.future"),
+                BillingClient.ProductType.INAPP to listOf("x.future", ServerFixtures.TOKENS),
+            ),
+            play.productQueries,
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // The purchase sheet
+    // ------------------------------------------------------------------
 
     @Test
     fun `a dismissed sheet is UserCancelled and uploads nothing`() = runTest {

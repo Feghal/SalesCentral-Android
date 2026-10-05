@@ -26,7 +26,7 @@ class SalesClientTest {
             TestFixtures.bundleJson(
                 extras = """
                     ,
-                    "products": [ { "productId": "com.foo.pro", "type": "subscription" } ],
+                    "products": [ { "productId": "com.foo.pro", "type": "auto_renewable_subscription" } ],
                     "paywalls": [ { "key": "main", "name": "Main", "productIds": ["com.foo.pro"] } ],
                     "remoteConfig": { "cta": "Go" },
                     "experimentAssignments": { "exp1": "variantB" },
@@ -428,7 +428,7 @@ class SalesClientTest {
               "restored": true,
               "applied": [ { "ok": true } ],
               "user": { "id": "u2", "premium": { "tier": "pro" }, "credits": { "balance": 0 } },
-              "products": [ { "productId": "p1", "type": "subscription" } ]
+              "products": [ { "productId": "p1", "type": "auto_renewable_subscription" } ]
             }
             """.trimIndent(),
         )

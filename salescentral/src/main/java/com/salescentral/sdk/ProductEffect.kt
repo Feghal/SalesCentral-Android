@@ -1,5 +1,6 @@
 package com.salescentral.sdk
 
+import com.android.billingclient.api.BillingClient
 import org.json.JSONObject
 
 /**
@@ -69,13 +70,59 @@ data class SalesProduct(
     val subscriptionPeriod: String? = null,
     val effects: List<ProductEffect> = emptyList(),
 ) {
-    /** True when the admin registered this SKU as an auto-renewing subscription. */
-    val isSubscription: Boolean get() = type == "subscription"
+    /**
+     * True when the admin registered this SKU as an auto-renewing subscription
+     * (`auto_renewable_subscription`, the server's type — see [TYPE_AUTO_RENEWABLE_SUBSCRIPTION];
+     * the legacy `"subscription"` is still accepted). Before 1.4.2 only the
+     * legacy value counted, which the server never sends.
+     */
+    val isSubscription: Boolean
+        get() = type == TYPE_AUTO_RENEWABLE_SUBSCRIPTION || type == TYPE_LEGACY_SUBSCRIPTION
 
     /** True when the admin registered this SKU as a consumable (repurchasable). */
-    val isConsumable: Boolean get() = type == "consumable"
+    val isConsumable: Boolean get() = type == TYPE_CONSUMABLE
+
+    /**
+     * The Google Play product type to ask Play for: `subs` for a subscription,
+     * `inapp` for the three one-time types (Play has no non-renewing
+     * subscription; such a pass is a one-time product there), null for a type
+     * this SDK does not know — the connector then asks Play under both.
+     */
+    internal val playProductType: String?
+        get() = when (type) {
+            TYPE_AUTO_RENEWABLE_SUBSCRIPTION, TYPE_LEGACY_SUBSCRIPTION -> BillingClient.ProductType.SUBS
+            TYPE_CONSUMABLE, TYPE_NON_CONSUMABLE, TYPE_NON_RENEWING_SUBSCRIPTION -> BillingClient.ProductType.INAPP
+            else -> null
+        }
+
+    /**
+     * How the SDK finishes this product's purchase with Play once the server
+     * applied it: consumed (true) or acknowledged (false). Consumables are
+     * consumed so they can be bought again; so is a non-renewing
+     * subscription — a pass the user buys again when it runs out, which Play
+     * only allows once the earlier purchase is consumed (Apple sells these
+     * repeatedly; acknowledging would let a user buy one exactly once per
+     * Google account). The server keeps the pass's time on the user record.
+     * Everything else — subscriptions, non-consumables, unknown types — is
+     * acknowledged, which keeps it owned and restorable.
+     */
+    internal val isConsumedOnPlay: Boolean
+        get() = type == TYPE_CONSUMABLE || type == TYPE_NON_RENEWING_SUBSCRIPTION
 
     companion object {
+        /**
+         * The product types the SalesCentral server sends
+         * (`central_sales_rest/models/Product.js` `PRODUCT_TYPES`; the admin API
+         * rejects any other value).
+         */
+        const val TYPE_AUTO_RENEWABLE_SUBSCRIPTION = "auto_renewable_subscription"
+        const val TYPE_CONSUMABLE = "consumable"
+        const val TYPE_NON_CONSUMABLE = "non_consumable"
+        const val TYPE_NON_RENEWING_SUBSCRIPTION = "non_renewing_subscription"
+
+        /** What SDK ≤ 1.4.1 expected for a subscription; still read as one. */
+        internal const val TYPE_LEGACY_SUBSCRIPTION = "subscription"
+
         internal fun fromJson(o: JSONObject): SalesProduct = SalesProduct(
             productId = o.optString("productId", ""),
             type = o.optString("type", ""),

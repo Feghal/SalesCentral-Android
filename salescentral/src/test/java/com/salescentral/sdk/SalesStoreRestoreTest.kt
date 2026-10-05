@@ -24,7 +24,7 @@ class SalesStoreRestoreTest {
           "restored": $restored,
           "applied": [ { "ok": true, "productId": "p1" } ],
           "user": { "id": "$userId", "premium": { "tier": "$tier" }, "credits": { "balance": 0 } },
-          "products": [ { "productId": "p1", "type": "subscription" } ]
+          "products": [ { "productId": "p1", "type": "auto_renewable_subscription" } ]
         }
     """.trimIndent()
 

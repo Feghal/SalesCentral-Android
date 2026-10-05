@@ -125,16 +125,20 @@ class PlayBillingConnector internal constructor(
 
     /**
      * Resolve admin-registered SKUs into Play [ProductDetails]. Splits the
-     * query by the catalog's product type (`subscription` → SUBS, everything
-     * else → INAPP) because Play requires the type up front. The returned
-     * list preserves [ids] order.
+     * query by the catalog's product type because Play requires the type up
+     * front ([SalesProduct.playProductType]: `auto_renewable_subscription` →
+     * SUBS; `consumable`, `non_consumable` and `non_renewing_subscription` →
+     * INAPP). A SKU of a type this SDK does not know (or missing from the
+     * catalog) is asked for under both — Play returns it under the one it
+     * has. The returned list preserves [ids] order.
      */
     suspend fun loadProducts(ids: List<String>): List<ProductDetails> {
         if (ids.isEmpty()) return emptyList()
         store.ensureReady()
         val catalog = client.configuredProducts.associateBy { it.productId }
-        val subs = ids.filter { catalog[it]?.isSubscription == true }
-        val inapp = ids.filter { catalog[it]?.isSubscription != true }
+        val playType = ids.associateWith { catalog[it]?.playProductType }
+        val subs = ids.filter { playType[it] != BillingClient.ProductType.INAPP }
+        val inapp = ids.filter { playType[it] != BillingClient.ProductType.SUBS }
 
         val found = mutableMapOf<String, ProductDetails>()
         val unfetched = mutableMapOf<String, String>()
@@ -153,10 +157,11 @@ class PlayBillingConnector internal constructor(
         query(BillingClient.ProductType.SUBS, subs)
         query(BillingClient.ProductType.INAPP, inapp)
 
-        if (found.size < ids.size) {
+        if (ids.any { it !in found }) {
             // Play Billing 8+ reports WHY a product came back empty (unknown id, wrong
             // type, no eligible offer) instead of silently omitting it — surface that
-            // per id so a misregistered SKU is diagnosable from the log alone.
+            // per id so a misregistered SKU is diagnosable from the log alone. (A SKU
+            // asked for under both types is unfetched under one even when found.)
             val missing = ids.filter { it !in found }.sorted()
             SalesLog.warn(
                 SalesLog.Category.STORE,
@@ -385,7 +390,7 @@ class PlayBillingConnector internal constructor(
      */
     private suspend fun finishWithPlay(purchase: Purchase) {
         val catalog = client.configuredProducts.associateBy { it.productId }
-        val isConsumable = purchase.products.any { catalog[it]?.isConsumable == true }
+        val isConsumable = purchase.products.any { catalog[it]?.isConsumedOnPlay == true }
         try {
             if (isConsumable) {
                 store.consume(purchase.purchaseToken)

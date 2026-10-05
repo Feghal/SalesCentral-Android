@@ -1,5 +1,7 @@
 package com.salescentral.sdk
 
+import com.android.billingclient.api.BillingClient
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -154,7 +156,7 @@ class ProductEffectTest {
                 """
                 {
                   "productId": "com.foo.pro",
-                  "type": "subscription",
+                  "type": "auto_renewable_subscription",
                   "displayName": "Pro",
                   "effects": [
                     { "type": "set_premium", "tier": "pro", "durationDays": 30 },
@@ -206,5 +208,70 @@ class ProductEffectTest {
         assertEquals(0.5, pw.data["ratio"]?.doubleValue)
         assertEquals(true, pw.data["on"]?.boolValue)
         assertEquals(2, pw.data["list"]?.arrayValue?.size)
+    }
+}
+
+/**
+ * SDK 1.4.2 (audit B1): the server's product types, read from the server's
+ * own serializer output ([ServerFixtures.PRODUCTS_JSON]). Before 1.4.2
+ * `isSubscription` was `type == "subscription"`, a value the server never
+ * sends, so every subscription was queried from Play as an in-app product
+ * and none could be listed or sold.
+ */
+class ProductTypeTest {
+
+    private val products: Map<String, SalesProduct> = JSONArray(ServerFixtures.PRODUCTS_JSON).let { arr ->
+        (0 until arr.length()).map { SalesProduct.fromJson(arr.getJSONObject(it)) }
+    }.associateBy { it.productId }
+
+    private fun product(type: String) = SalesProduct.fromJson(JSONObject().put("productId", "p").put("type", type))
+
+    @Test
+    fun `the server's auto-renewable subscription is a Play subscription`() {
+        val weekly = products.getValue(ServerFixtures.WEEKLY)
+        assertEquals("auto_renewable_subscription", weekly.type)
+        assertTrue(weekly.isSubscription)
+        assertFalse(weekly.isConsumable)
+        assertEquals(BillingClient.ProductType.SUBS, weekly.playProductType)
+        assertFalse("a subscription is acknowledged, never consumed", weekly.isConsumedOnPlay)
+    }
+
+    @Test
+    fun `the three one-time types are Play in-app products`() {
+        for (id in listOf(ServerFixtures.TOKENS, ServerFixtures.LIFETIME, ServerFixtures.PASS)) {
+            val p = products.getValue(id)
+            assertFalse("$id (${p.type})", p.isSubscription)
+            assertEquals("$id (${p.type})", BillingClient.ProductType.INAPP, p.playProductType)
+        }
+    }
+
+    @Test
+    fun `consumables and non-renewing passes are consumed, a non-consumable is acknowledged`() {
+        val tokens = products.getValue(ServerFixtures.TOKENS)
+        assertTrue(tokens.isConsumable)
+        assertTrue(tokens.isConsumedOnPlay)
+        // A pass must be buyable again once it runs out; Play only allows that for a consumed purchase.
+        val pass = products.getValue(ServerFixtures.PASS)
+        assertFalse("not the admin's consumable type", pass.isConsumable)
+        assertTrue(pass.isConsumedOnPlay)
+        val lifetime = products.getValue(ServerFixtures.LIFETIME)
+        assertFalse(lifetime.isConsumable)
+        assertFalse(lifetime.isConsumedOnPlay)
+    }
+
+    @Test
+    fun `the legacy subscription type still reads as a subscription`() {
+        val legacy = product("subscription")
+        assertTrue(legacy.isSubscription)
+        assertEquals(BillingClient.ProductType.SUBS, legacy.playProductType)
+    }
+
+    @Test
+    fun `an unknown type has no Play product type`() {
+        val future = product("something_new")
+        assertFalse(future.isSubscription)
+        assertFalse(future.isConsumable)
+        assertEquals(null, future.playProductType)
+        assertFalse(future.isConsumedOnPlay)
     }
 }
