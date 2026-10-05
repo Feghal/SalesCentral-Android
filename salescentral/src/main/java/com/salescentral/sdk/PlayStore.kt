@@ -32,10 +32,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * listener, acknowledge / consume results, the sweep) through a fake of this
  * interface instead. Production: [BillingClientPlayStore].
  *
- * Play's own value types ([BillingResult], [Purchase]) cross the seam
- * unchanged — both are constructible off-device. [ProductDetails] is not
- * (its constructor is package-private), so nothing in the connector's
- * testable logic reads one; it only passes it through to [launchBillingFlow].
+ * Play's own value types ([BillingResult], [Purchase], [ProductDetails])
+ * cross the seam unchanged. The first two are constructible off-device;
+ * [ProductDetails]'s constructor is package-private, so the tests build one
+ * by reflection from the JSON Play delivers (`FakePlayStore.productDetails`).
  */
 internal interface PlayStore {
 

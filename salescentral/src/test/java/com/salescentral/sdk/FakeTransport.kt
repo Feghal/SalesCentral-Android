@@ -50,13 +50,22 @@ class FakeTransport : HttpTransport {
         }
     }
 
+    /**
+     * Consulted before the FIFO queue: answers a request by its content (or
+     * returns null to fall through to the queue) — for tests where the order
+     * of concurrent requests is not fixed.
+     */
+    var responder: ((Recorded) -> HttpTransport.Response?)? = null
+
     override suspend fun execute(
         url: String,
         method: String,
         headers: Map<String, String>,
         body: ByteArray?,
     ): HttpTransport.Response {
-        requests.add(Recorded(url, method, headers, body?.decodeToString()))
+        val recorded = Recorded(url, method, headers, body?.decodeToString())
+        requests.add(recorded)
+        responder?.invoke(recorded)?.let { return it }
         val next = synchronized(queue) { queue.removeFirstOrNull() }
             ?: throw AssertionError("FakeTransport: no response queued for $method $url")
         return next()

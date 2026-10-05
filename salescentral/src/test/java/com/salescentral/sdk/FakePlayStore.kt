@@ -48,10 +48,19 @@ internal class FakePlayStore : PlayStore {
     val acknowledgeAnswers: ArrayDeque<Int> = ArrayDeque()
     val consumeAnswers: ArrayDeque<Int> = ArrayDeque()
 
-    /** Every product-details query, as (Play product type, ids); the fake finds no product (ProductDetails cannot be built off-device). */
+    /** Every product-details query, as (Play product type, ids). */
     val productQueries: MutableList<Pair<String, List<String>>> = Collections.synchronizedList(mutableListOf())
     var productQueryCode: Int = BillingClient.BillingResponseCode.OK
     var unfetched: Map<String, String> = emptyMap()
+
+    /** What Play's catalog holds (see [productDetails]); a query returns the ones it asked for, by type. */
+    val catalog: MutableList<ProductDetails> = mutableListOf()
+
+    /** Every sheet opened, as `productId|offerToken|accountId`. */
+    val launches: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    /** What opening the sheet answers; may [deliver] a listener callback first, as Play does. */
+    var onLaunch: (ProductDetails) -> BillingResult = { result(BillingClient.BillingResponseCode.OK) }
 
     private var listener: ((BillingResult, List<Purchase>?) -> Unit)? = null
 
@@ -63,7 +72,8 @@ internal class FakePlayStore : PlayStore {
     override suspend fun queryProductDetails(type: String, ids: List<String>): ProductQueryResult {
         calls += "queryProductDetails:$type:${ids.joinToString(",")}"
         productQueries += type to ids
-        return ProductQueryResult(result(productQueryCode), emptyList(), unfetched.filterKeys { it in ids })
+        val found = catalog.filter { it.productType == type && it.productId in ids }
+        return ProductQueryResult(result(productQueryCode), found, unfetched.filterKeys { it in ids })
     }
 
     override suspend fun queryPurchases(type: String): PurchasesQueryResult {
@@ -78,7 +88,11 @@ internal class FakePlayStore : PlayStore {
         product: ProductDetails,
         offerToken: String?,
         obfuscatedAccountId: String?,
-    ): BillingResult = throw AssertionError("tests launch through PlayBillingConnector.purchaseFlow")
+    ): BillingResult {
+        calls += "launch:${product.productId}"
+        launches += "${product.productId}|$offerToken|$obfuscatedAccountId"
+        return onLaunch(product)
+    }
 
     override suspend fun acknowledge(purchaseToken: String): BillingResult {
         calls += "acknowledge:$purchaseToken"
@@ -131,6 +145,54 @@ internal class FakePlayStore : PlayStore {
     }
 
     companion object {
+        /**
+         * A Play [ProductDetails], built from the JSON Play delivers (the keys
+         * the library parses: `productId`, `type`, `title`, `name`,
+         * `description`, `subscriptionOfferDetails[].offerIdToken` /
+         * `basePlanId` / `offerId` / `pricingPhases`). Its constructor is
+         * package-private — this is the only way to get one off-device.
+         */
+        fun productDetails(productId: String, type: String, offerTokens: List<String> = emptyList()): ProductDetails {
+            val json = JSONObject().apply {
+                put("productId", productId)
+                put("type", type)
+                put("title", "$productId (GO AI)")
+                put("name", productId)
+                put("description", "")
+                if (type == BillingClient.ProductType.SUBS) {
+                    put(
+                        "subscriptionOfferDetails",
+                        org.json.JSONArray().apply {
+                            offerTokens.forEachIndexed { i, token ->
+                                put(
+                                    JSONObject().apply {
+                                        put("basePlanId", "base")
+                                        if (i > 0) put("offerId", "offer-$i")
+                                        put("offerIdToken", token)
+                                        put(
+                                            "pricingPhases",
+                                            org.json.JSONArray().put(
+                                                JSONObject()
+                                                    .put("priceAmountMicros", 4_990_000)
+                                                    .put("priceCurrencyCode", "USD")
+                                                    .put("formattedPrice", "$4.99")
+                                                    .put("billingPeriod", "P1W")
+                                                    .put("recurrenceMode", 1),
+                                            ),
+                                        )
+                                        put("offerTags", org.json.JSONArray())
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+            val ctor = ProductDetails::class.java.getDeclaredConstructor(String::class.java)
+            ctor.isAccessible = true
+            return ctor.newInstance(json.toString())
+        }
+
         fun result(code: Int, debugMessage: String = ""): BillingResult =
             BillingResult.newBuilder().setResponseCode(code).setDebugMessage(debugMessage).build()
 

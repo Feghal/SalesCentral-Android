@@ -367,8 +367,8 @@ class PlayBillingConnector internal constructor(
     /**
      * [purchase] minus the [ProductDetails] handling: [launch] opens Play's
      * sheet (stamped with the account id it is handed) and returns Play's
-     * launch result. Internal so the JVM tests can drive the whole flow
-     * without a `ProductDetails`, which cannot be constructed off-device.
+     * launch result. Internal so the JVM tests can drive the flow without a
+     * `ProductDetails` or an `Activity`.
      */
     internal suspend fun purchaseFlow(
         productId: String,
@@ -505,7 +505,15 @@ class PlayBillingConnector internal constructor(
     private fun onPurchasesUpdated(result: BillingResult, purchases: List<Purchase>?) {
         when (result.responseCode) {
             BillingClient.BillingResponseCode.OK -> {
-                for (purchase in purchases.orEmpty()) {
+                if (purchases.isNullOrEmpty()) {
+                    // OK without a purchase answers nothing; leaving an open
+                    // sheet's purchase() waiting would hold purchaseMutex — and
+                    // every later purchase — forever. A purchase Play does
+                    // complete after all still reaches the observer path / sweep.
+                    completeActive(PurchaseOutcome.Failed(result.responseCode, "Play reported OK without a purchase"))
+                    return
+                }
+                for (purchase in purchases) {
                     val awaiter = synchronized(pendingLock) {
                         val active = activePurchase
                         if (active != null && purchase.products.any { it in active.productIds }) {
