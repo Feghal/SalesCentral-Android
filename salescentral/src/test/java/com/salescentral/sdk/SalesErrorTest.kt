@@ -16,6 +16,12 @@ import org.junit.Test
 class SalesErrorTest {
 
     @Test
+    fun `a Play Integrity failure carries its code, a transport failure none`() {
+        assertEquals(-8, SalesError.Network("play_integrity: TOO_MANY_REQUESTS (-8)", integrityErrorCode = -8).integrityErrorCode)
+        assertNull(SalesError.Network("Unable to resolve host").integrityErrorCode)
+    }
+
+    @Test
     fun `ReceiptUpload names the product and carries the cause message`() {
         val cause = SalesError.Http(503, "upstream_unavailable", "try later")
         val e = SalesError.ReceiptUpload("goai.sub.weekly", cause)

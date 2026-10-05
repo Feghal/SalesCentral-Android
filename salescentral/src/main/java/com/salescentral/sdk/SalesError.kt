@@ -19,15 +19,23 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
     /**
      * The transport itself failed (DNS, TLS, offline, etc.) — or, since the
      * device attestation rides on every asserted call, Play Integrity could
-     * not produce a token (the message reads `play_integrity: <NAME> (<code>)`).
+     * not produce a token (the message reads `play_integrity: <NAME> (<code>)`
+     * and [integrityErrorCode] is set).
      */
-    class Network internal constructor(
+    class Network @JvmOverloads constructor(
         detail: String,
-        /** Play Integrity's `IntegrityErrorCode` when this was Play Integrity failing; null for a transport failure. */
-        internal val integrityErrorCode: Int?,
-    ) : SalesError("Network error: $detail") {
-        constructor(detail: String) : this(detail, null)
-    }
+        /**
+         * Set when this was Play Integrity failing to produce a token (public
+         * since 1.4.3): Google's `IntegrityErrorCode` — e.g. `-3`
+         * NETWORK_ERROR, `-8` TOO_MANY_REQUESTS, `-14`
+         * PLAY_STORE_VERSION_OUTDATED, `-15` PLAY_SERVICES_VERSION_OUTDATED
+         * (developer.android.com/google/play/integrity/error-codes) — or `0`
+         * when it failed without a code of its own (no answer within 25 s, an
+         * unexpected error). Null for a transport failure. Lets an app tell
+         * "update the Play Store" from "you're offline".
+         */
+        val integrityErrorCode: Int? = null,
+    ) : SalesError("Network error: $detail")
 
     /** A precondition wasn't met locally (e.g. no token, invalid input). */
     class InvalidState(detail: String) : SalesError("Invalid state: $detail")
