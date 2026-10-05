@@ -4,6 +4,9 @@ import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -63,6 +66,14 @@ class SalesClient(
             "SalesConfig.tokenStore is null — construct the client via SalesCentral.configure(context, config), " +
                 "or pass a TokenStore in the config.",
         )
+
+    /**
+     * Where a shared createOrFetchUser fetch runs (see [ensureUser]): owned
+     * by no single caller, so one caller being cancelled does not cancel the
+     * fetch the others joined. `internal var` (like [networkMonitorFactory])
+     * so tests can point it at their scheduler.
+     */
+    internal var requestScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /**
      * Server-driven analytics-only (SDK 1.3.0). Android has no client-side
@@ -177,14 +188,44 @@ class SalesClient(
      */
     suspend fun ensureUser(context: UserContext = defaultUserContext()): SalesUser {
         context.clientId = clientId() // idempotent-create key (see clientId())
-        val resp = request(
-            SalesConfig.Endpoint.CREATE_OR_FETCH_USER,
-            method = "POST",
-            body = context.toJson(),
-            attachUserToken = tokenStore.read() != null,
-        )
-        return absorbBundle(resp)
+        val attachUserToken = tokenStore.read() != null
+        val body = context.toJson()
+        // Concurrent calls that would send the identical request — the
+        // bootstrap, a foreground refresh, a paywall cache miss at app start —
+        // share one round trip: one challenge, one Play Integrity token
+        // (1.4.2, the Swift SDK's 130fbfa). A call whose body differs (a push
+        // token, new context) is never merged. Keyed by the canonical body
+        // plus whether a user token rides along, so the tokenless re-mint
+        // inside a 403 token_key_mismatch never joins the fetch it repairs.
+        val key = JsonUtil.canonical(body) + if (attachUserToken) "#token" else "#tokenless"
+        val (fetch, owner) = synchronized(userFetchLock) {
+            userFetchesInFlight[key]?.let { it to false } ?: run {
+                val started = requestScope.async(start = CoroutineStart.LAZY) {
+                    absorbBundle(
+                        request(
+                            SalesConfig.Endpoint.CREATE_OR_FETCH_USER,
+                            method = "POST",
+                            body = body,
+                            attachUserToken = attachUserToken,
+                        ),
+                    )
+                }
+                userFetchesInFlight[key] = started
+                started to true
+            }
+        }
+        if (owner) {
+            fetch.invokeOnCompletion {
+                synchronized(userFetchLock) { if (userFetchesInFlight[key] === fetch) userFetchesInFlight.remove(key) }
+            }
+            fetch.start()
+        }
+        return fetch.await()
     }
+
+    /** createOrFetchUser requests in flight (see [ensureUser]). */
+    private val userFetchLock = Any()
+    private val userFetchesInFlight = HashMap<String, Deferred<SalesUser>>()
 
     /**
      * Stable client id (UUID) persisted in the token store, generated once
@@ -1109,13 +1150,21 @@ class SalesClient(
         var activeKeyId = keyId
         val assertion: ByteArray = try {
             attestService.generateAssertion(activeKeyId, clientDataHash)
-        } catch (e: Exception) {
-            // The stored key can no longer sign — its hardware key was
-            // invalidated (device restore, key rotation). Discard it, attest
-            // a fresh key, and sign once more. The challenge above is not
-            // consumed until the asserted request reaches the server, so it
-            // stays valid here.
-            SalesLog.warn(SalesLog.Category.SDK, "generateAssertion failed for stored key ($e) — re-attesting a fresh key")
+        } catch (e: AttestKeyInvalidatedException) {
+            // The service says its stored key can no longer sign (a hardware
+            // key the platform lost). Discard it, attest a fresh key, and sign
+            // once more. The challenge above is not consumed until the asserted
+            // request reaches the server, so it stays valid here.
+            //
+            // Nothing else gets here (1.4.2, the Swift SDK's 130fbfa): any
+            // other failure — for Play Integrity an offline device, a quota, a
+            // busy Google, an outdated Play Store — surfaces with the key kept.
+            // A new key costs a fresh attestation, leaves an orphaned device
+            // record on the server, and the user's token is bound to the old
+            // key (403 token_key_mismatch → a re-mint), so replacing it on a
+            // transient error only multiplied the failures. The server says
+            // when it does not know a key (401 unknown_attest_key, below).
+            SalesLog.warn(SalesLog.Category.SDK, "stored attest key can no longer sign (${e.message}) — registering a new key")
             tokenStore.clearAttestKeyId()
             activeKeyId = ensureAttestedKeyId()
             attestService.generateAssertion(activeKeyId, clientDataHash)
@@ -1130,6 +1179,25 @@ class SalesClient(
     private fun sha256(data: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(data)
 
+    /** One asserted request at a time, from signing until the server answers (see [request]). */
+    private val assertionTurn = Mutex()
+
+    private suspend fun send(
+        url: String,
+        method: String,
+        endpoint: SalesConfig.Endpoint,
+        headers: Map<String, String>,
+        bodyData: ByteArray?,
+    ): HttpTransport.Response {
+        SalesLog.debug(SalesLog.Category.HTTP, "→ $method $endpoint")
+        return try {
+            transport.execute(url, method, headers, bodyData)
+        } catch (e: IOException) {
+            SalesLog.error(SalesLog.Category.HTTP, "✗ $method $endpoint network: ${e.message}")
+            throw SalesError.Network(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
     private suspend fun request(
         endpoint: SalesConfig.Endpoint,
         method: String,
@@ -1140,40 +1208,47 @@ class SalesClient(
         val url = config.urlFor(endpoint)
         val headers = mutableMapOf<String, String>()
         headers["x-app-key"] = config.apiKey
+        // The user token as of the call, read BEFORE waiting for a turn below
+        // (the Swift SDK's 130fbfa): a call queued behind a 403
+        // token_key_mismatch must not read the store while that call re-mints
+        // (it is empty then) — the server answers a tokenless spend 401 and
+        // makes a NEW user for a tokenless properties update.
         if (attachUserToken) {
             tokenStore.read()?.let { headers["x-user-token"] = it }
         }
         val bodyData: ByteArray? = body?.toString()?.toByteArray(Charsets.UTF_8)
-        if (endpoint in assertedEndpoints) {
-            if (attestService.isSupported) {
+        if (bodyData != null) headers["Content-Type"] = "application/json"
+        val start = System.currentTimeMillis()
+        val resp = if (endpoint in assertedEndpoints && attestService.isSupported) {
+            // Asserted calls take turns (1.4.2, the Swift SDK's 130fbfa): one
+            // at a time, from signing until the server answers. Parallel
+            // integrity requests at app start each cost a token and, failing
+            // together, each used to replace the key (see attestHeaders). FIFO
+            // (kotlinx Mutex is fair). Released before the retry paths below
+            // re-enter request().
+            assertionTurn.withLock {
                 headers += attestHeaders(bodyData ?: ByteArray(0))
-            } else {
+                send(url, method, endpoint, headers, bodyData)
+            }
+        } else {
+            if (endpoint in assertedEndpoints) {
                 // This platform cannot produce an attestation the server can
-                // verify (the backend supports Apple App Attest only today).
-                // Signal it explicitly — the server quarantines the session
-                // as a SANDBOX identity: play-money credits, Sandbox-only
-                // receipts, excluded from production analytics.
+                // verify ("playIntegrity" is off in SalesCentral.json). Signal
+                // it explicitly — the server quarantines the session as a
+                // SANDBOX identity: play-money credits, Sandbox-only receipts,
+                // excluded from production analytics.
                 headers["x-attest-unsupported"] = "1"
                 if (!warnedUnattested) {
                     warnedUnattested = true
                     SalesLog.warn(
                         SalesLog.Category.SDK,
                         "Device attestation unavailable — running UNATTESTED. This identity is SANDBOX " +
-                            "(excluded from production data). The backend needs Play Integrity support " +
-                            "for attested Android sessions.",
+                            "(excluded from production data). Set \"playIntegrity\": true in SalesCentral.json " +
+                            "(regenerate it from the admin) for production identities.",
                     )
                 }
             }
-        }
-        if (bodyData != null) headers["Content-Type"] = "application/json"
-
-        SalesLog.debug(SalesLog.Category.HTTP, "→ $method $endpoint")
-        val start = System.currentTimeMillis()
-        val resp = try {
-            transport.execute(url, method, headers, bodyData)
-        } catch (e: IOException) {
-            SalesLog.error(SalesLog.Category.HTTP, "✗ $method $endpoint network: ${e.message}")
-            throw SalesError.Network(e.message ?: e.javaClass.simpleName)
+            send(url, method, endpoint, headers, bodyData)
         }
         val ms = System.currentTimeMillis() - start
         if (resp.status !in 200..299) {

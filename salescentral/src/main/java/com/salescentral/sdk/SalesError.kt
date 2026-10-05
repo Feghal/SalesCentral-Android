@@ -16,8 +16,18 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
     /** The response couldn't be decoded into the expected shape. */
     class Decoding(detail: String) : SalesError("Decoding error: $detail")
 
-    /** The transport itself failed (DNS, TLS, offline, etc.). */
-    class Network(detail: String) : SalesError("Network error: $detail")
+    /**
+     * The transport itself failed (DNS, TLS, offline, etc.) — or, since the
+     * device attestation rides on every asserted call, Play Integrity could
+     * not produce a token (the message reads `play_integrity: <NAME> (<code>)`).
+     */
+    class Network internal constructor(
+        detail: String,
+        /** Play Integrity's `IntegrityErrorCode` when this was Play Integrity failing; null for a transport failure. */
+        internal val integrityErrorCode: Int?,
+    ) : SalesError("Network error: $detail") {
+        constructor(detail: String) : this(detail, null)
+    }
 
     /** A precondition wasn't met locally (e.g. no token, invalid input). */
     class InvalidState(detail: String) : SalesError("Invalid state: $detail")

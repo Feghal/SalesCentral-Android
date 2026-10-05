@@ -62,6 +62,20 @@ internal object JsonUtil {
     fun optDate(o: JSONObject, key: String): Instant? = parseDate(optString(o, key))
 
     /**
+     * A JSON value as text with every object's keys sorted, so two equal
+     * values always give the same string (`JSONObject`'s own key order is
+     * not guaranteed). For comparing request bodies — never sent.
+     */
+    fun canonical(value: Any?): String = when (value) {
+        null, JSONObject.NULL -> "null"
+        is JSONObject -> value.keys().asSequence().sorted()
+            .joinToString(",", "{", "}") { k -> JSONObject.quote(k) + ":" + canonical(value.opt(k)) }
+        is JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonical(value.opt(it)) }
+        is String -> JSONObject.quote(value)
+        else -> value.toString()
+    }
+
+    /**
      * Encode an arbitrary Kotlin value into an org.json-compatible value.
      * Supports null, String, Boolean, Number, Instant, Map<String, *>,
      * List/Array, [SalesAnyValue], and [SalesPropertyValue]. Anything else

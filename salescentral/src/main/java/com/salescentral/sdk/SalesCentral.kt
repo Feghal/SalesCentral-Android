@@ -115,10 +115,7 @@ object SalesCentral {
                 // No user established (e.g. offline first launch). Do NOT mark
                 // _bootstrapped — leave it retryable — and watch for reconnect so
                 // we recover automatically once the network returns.
-                SalesLog.warn(
-                    SalesLog.Category.SDK,
-                    "start() — bootstrap failed (no user; likely offline). Watching for reconnect to retry.",
-                )
+                SalesLog.warn(SalesLog.Category.SDK, bootstrapFailureMessage(store.lastBootstrapError))
                 startReconnectMonitor(context.applicationContext)
                 return
             }
@@ -141,6 +138,26 @@ object SalesCentral {
             // by now (ProductsLoader keeps only in-flight or non-empty jobs),
             // so this never inherits an empty or failed result.
             products.prefetch()
+        }
+    }
+
+    /**
+     * [start]'s log line for a failed bootstrap (1.4.2, the Swift SDK's
+     * 130fbfa). Only a transport error means the device is probably offline;
+     * a server rejection or a Play Integrity failure on an online device says
+     * what it actually was — it used to say "likely offline" for everything.
+     */
+    internal fun bootstrapFailureMessage(error: Throwable?): String {
+        val retry = "Watching for reconnect to retry."
+        return when {
+            error == null -> "start() — bootstrap failed (no user). $retry"
+            error is SalesError.Network && error.integrityErrorCode != null ->
+                "start() — bootstrap failed: Play Integrity could not sign the request " +
+                    "(error ${error.integrityErrorCode}): ${error.message}. $retry"
+            error is SalesError.Network -> "start() — bootstrap failed: ${error.message}; likely offline. $retry"
+            error is SalesError.Http ->
+                "start() — bootstrap failed: server answered HTTP ${error.status} ${error.errorCode}. $retry"
+            else -> "start() — bootstrap failed: $error. $retry"
         }
     }
 

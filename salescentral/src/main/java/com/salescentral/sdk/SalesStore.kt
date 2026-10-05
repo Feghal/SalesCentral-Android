@@ -64,6 +64,17 @@ class SalesStore(val client: SalesClient) {
     var didBootstrap: Boolean = false
         private set
 
+    /**
+     * Why the most recent [bootstrap] failed; null once one succeeds. Kept as
+     * thrown — [lastError] flattens anything that isn't a [SalesError] into
+     * [SalesError.Network] — so [SalesCentral.start] can tell an offline
+     * device from a server rejection or a Play Integrity failure (1.4.2, the
+     * Swift SDK's 130fbfa).
+     */
+    @Volatile
+    internal var lastBootstrapError: Throwable? = null
+        private set
+
     // Single-flight guard for concurrent bootstrap callers.
     private val bootstrapMutex = Mutex()
 
@@ -91,6 +102,7 @@ class SalesStore(val client: SalesClient) {
     suspend fun bootstrap(context: UserContext? = null) {
         try {
             _user.value = if (context != null) client.ensureUser(context) else client.ensureUser()
+            lastBootstrapError = null
             _products.value = client.configuredProducts
             _retention.value = client.retentionStatus
             if (client.analyticsOnly) {
@@ -113,8 +125,10 @@ class SalesStore(val client: SalesClient) {
             }
             sessionTracker.start()
         } catch (e: SalesError) {
+            lastBootstrapError = e
             _lastError.value = e
         } catch (e: Exception) {
+            lastBootstrapError = e
             _lastError.value = SalesError.Network(e.message ?: e.javaClass.simpleName)
         }
     }

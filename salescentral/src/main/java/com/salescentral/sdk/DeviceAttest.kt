@@ -1,5 +1,15 @@
 package com.salescentral.sdk
 
+import com.google.android.play.core.integrity.IntegrityManager
+import com.google.android.play.core.integrity.IntegrityManagerFactory
+import com.google.android.play.core.integrity.IntegrityServiceException
+import com.google.android.play.core.integrity.IntegrityTokenRequest
+import com.google.android.play.core.integrity.model.IntegrityErrorCode
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
 /**
  * Abstraction over hardware device attestation, mirroring the iOS SDK's
  * `AppAttestServicing` (backed there by Apple App Attest).
@@ -36,6 +46,23 @@ interface DeviceAttestService {
 }
 
 /**
+ * Thrown by a [DeviceAttestService]'s [DeviceAttestService.generateAssertion]
+ * when its stored key can no longer sign — a hardware-backed key the platform
+ * lost (a restore, a key rotation). The client then registers ONE new key
+ * and signs once more.
+ *
+ * Any other failure keeps the key (1.4.2, the Android port of the Swift
+ * SDK's 130fbfa): a new key costs a fresh attestation and leaves an orphaned
+ * device record on the server, and the user's session token is bound to the
+ * old key, so replacing it on a transient error (offline, a quota, a busy
+ * Google) only multiplied the failures. [PlayIntegrityAttestService] never
+ * throws this — its key is a UUID with no hardware behind it, so nothing on
+ * the device can invalidate it; the server says so instead
+ * (`401 unknown_attest_key`), and the client re-registers then.
+ */
+class AttestKeyInvalidatedException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
  * Default service: attestation off (see [DeviceAttestService] docs — the
  * session runs as a sandbox identity).
  */
@@ -58,11 +85,23 @@ class UnsupportedAttestService : DeviceAttestService {
  * clientDataHash — which binds each token to the exact challenge + request
  * body, the same recipe App Attest uses. The server decodes tokens with
  * Google's Play Integrity API and checks the verdicts + nonce.
+ *
+ * A transient Play Integrity error (`NETWORK_ERROR`, `GOOGLE_SERVER_UNAVAILABLE`,
+ * `CLIENT_TRANSIENT_ERROR`, `INTERNAL_ERROR` — Google's "retry" codes,
+ * developer.android.com/google/play/integrity/error-codes) is retried twice
+ * (after 1 s and 3 s); `TOO_MANY_REQUESTS` is not (a daily quota does not
+ * clear in seconds — retrying only spends more of it). A failure surfaces as
+ * [SalesError.Network] whose message names the code (`play_integrity:
+ * TOO_MANY_REQUESTS (-8): …`); the key is never replaced for it (see
+ * [AttestKeyInvalidatedException]).
  */
-class PlayIntegrityAttestService(context: android.content.Context) : DeviceAttestService {
+class PlayIntegrityAttestService internal constructor(
+    private val manager: IntegrityManager,
+    /** Waits before each retry of a transient error; the tests pass zeros. */
+    private val retryDelaysMs: LongArray = TRANSIENT_RETRY_DELAYS_MS,
+) : DeviceAttestService {
 
-    private val manager: com.google.android.play.core.integrity.IntegrityManager =
-        com.google.android.play.core.integrity.IntegrityManagerFactory.create(context.applicationContext)
+    constructor(context: android.content.Context) : this(IntegrityManagerFactory.create(context.applicationContext))
 
     override val isSupported: Boolean get() = true
     override val platform: String get() = "play_integrity"
@@ -79,19 +118,85 @@ class PlayIntegrityAttestService(context: android.content.Context) : DeviceAttes
         // Classic-request nonce: base64 URL-safe, no padding/wrap. The server
         // recomputes exactly this from the challenge + body it received.
         val nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(clientDataHash)
-        val request = com.google.android.play.core.integrity.IntegrityTokenRequest.builder()
-            .setNonce(nonce)
-            .build()
-        return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            manager.requestIntegrityToken(request)
-                .addOnSuccessListener { resp ->
-                    cont.resumeWith(Result.success(resp.token().toByteArray(Charsets.UTF_8)))
+        var attempt = 0
+        while (true) {
+            try {
+                return requestOnce(nonce)
+            } catch (failure: IntegrityFailure) {
+                val code = failure.code
+                if (code != null && code in TRANSIENT_CODES && attempt < retryDelaysMs.size) {
+                    SalesLog.warn(SalesLog.Category.SDK, "Play Integrity ${codeName(code)} ($code) — retrying")
+                    delay(retryDelaysMs[attempt++])
+                    continue
                 }
-                .addOnFailureListener { err ->
-                    cont.resumeWith(
-                        Result.failure(SalesError.Network("play_integrity: ${err.message ?: err.javaClass.simpleName}")),
+                throw SalesError.Network(
+                    "play_integrity: ${code?.let { "${codeName(it)} ($it)" } ?: "error"}: ${failure.message}",
+                    integrityErrorCode = code ?: 0,
+                )
+            }
+        }
+    }
+
+    /** One classic request. Completes on Play's own thread — no hop through the main thread. */
+    private suspend fun requestOnce(nonce: String): ByteArray = suspendCancellableCoroutine { cont ->
+        manager.requestIntegrityToken(IntegrityTokenRequest.builder().setNonce(nonce).build())
+            .addOnCompleteListener(DirectExecutor) { task ->
+                if (task.isSuccessful) {
+                    cont.resume(task.result.token().toByteArray(Charsets.UTF_8))
+                } else {
+                    val error = task.exception
+                    cont.resumeWithException(
+                        IntegrityFailure(
+                            code = (error as? IntegrityServiceException)?.errorCode,
+                            message = error?.message ?: if (task.isCanceled) "cancelled" else "failed",
+                        ),
                     )
                 }
+            }
+    }
+
+    /** A failed classic request, with Play's `IntegrityErrorCode` when there is one. */
+    private class IntegrityFailure(val code: Int?, message: String) : Exception(message)
+
+    private object DirectExecutor : java.util.concurrent.Executor {
+        override fun execute(command: Runnable) = command.run()
+    }
+
+    internal companion object {
+        /** Google's "retry with an exponential backoff" codes, minus TOO_MANY_REQUESTS. */
+        val TRANSIENT_CODES: Set<Int> = setOf(
+            IntegrityErrorCode.NETWORK_ERROR,
+            IntegrityErrorCode.GOOGLE_SERVER_UNAVAILABLE,
+            IntegrityErrorCode.CLIENT_TRANSIENT_ERROR,
+            IntegrityErrorCode.INTERNAL_ERROR,
+        )
+
+        /**
+         * Short, because asserted calls take turns: a call retrying here holds
+         * up every other asserted call behind it.
+         */
+        val TRANSIENT_RETRY_DELAYS_MS: LongArray = longArrayOf(1_000, 3_000)
+
+        fun codeName(code: Int): String = when (code) {
+            IntegrityErrorCode.API_NOT_AVAILABLE -> "API_NOT_AVAILABLE"
+            IntegrityErrorCode.PLAY_STORE_NOT_FOUND -> "PLAY_STORE_NOT_FOUND"
+            IntegrityErrorCode.NETWORK_ERROR -> "NETWORK_ERROR"
+            IntegrityErrorCode.PLAY_STORE_ACCOUNT_NOT_FOUND -> "PLAY_STORE_ACCOUNT_NOT_FOUND"
+            IntegrityErrorCode.APP_NOT_INSTALLED -> "APP_NOT_INSTALLED"
+            IntegrityErrorCode.PLAY_SERVICES_NOT_FOUND -> "PLAY_SERVICES_NOT_FOUND"
+            IntegrityErrorCode.APP_UID_MISMATCH -> "APP_UID_MISMATCH"
+            IntegrityErrorCode.TOO_MANY_REQUESTS -> "TOO_MANY_REQUESTS"
+            IntegrityErrorCode.CANNOT_BIND_TO_SERVICE -> "CANNOT_BIND_TO_SERVICE"
+            IntegrityErrorCode.NONCE_TOO_SHORT -> "NONCE_TOO_SHORT"
+            IntegrityErrorCode.NONCE_TOO_LONG -> "NONCE_TOO_LONG"
+            IntegrityErrorCode.GOOGLE_SERVER_UNAVAILABLE -> "GOOGLE_SERVER_UNAVAILABLE"
+            IntegrityErrorCode.NONCE_IS_NOT_BASE64 -> "NONCE_IS_NOT_BASE64"
+            IntegrityErrorCode.PLAY_STORE_VERSION_OUTDATED -> "PLAY_STORE_VERSION_OUTDATED"
+            IntegrityErrorCode.PLAY_SERVICES_VERSION_OUTDATED -> "PLAY_SERVICES_VERSION_OUTDATED"
+            IntegrityErrorCode.CLOUD_PROJECT_NUMBER_IS_INVALID -> "CLOUD_PROJECT_NUMBER_IS_INVALID"
+            IntegrityErrorCode.CLIENT_TRANSIENT_ERROR -> "CLIENT_TRANSIENT_ERROR"
+            IntegrityErrorCode.INTERNAL_ERROR -> "INTERNAL_ERROR"
+            else -> "error"
         }
     }
 }
