@@ -4,6 +4,57 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.5.0] - 2026-10-05
+
+Play Integrity at scale. Needs nothing from the app; pairs with a
+SalesCentral server from 2026-10 (`central_sales_rest` 4bf5ce3) and behaves
+exactly like 1.4.3 against an older one. Source-compatible with 1.4.3: two
+`TokenStore` methods with default implementations, nothing removed.
+
+### Changed
+- **About one Play Integrity token a day instead of one per attested call.**
+  The server now trusts a device for a while after a good verdict (24 h by
+  default, per app). An attested call that carries the user's session —
+  a bootstrap after the first, a credit spend, a reward claim, a purchase
+  upload — goes out with the device key alone (`x-attest-assertion: trust`,
+  no challenge, no token); only `401 attestation_required` (trust missing or
+  stale) costs one token, and the call is retried once with it. A tokenless
+  bootstrap and a restore still carry a token: the server resolves an
+  identity on those. With 1.4.3 a GO AI-like app spent ~19 tokens per active
+  user per day, so Google's default 10,000 covered ~525 daily users; now it
+  covers roughly 10,000, less one per new install and per restore. Faster
+  too: a trusted call is one round trip instead of a challenge, a classic
+  token ("a few seconds") and the call.
+- **A Google outage or an exhausted quota no longer fails attested calls on
+  the device.** When Play cannot issue a token (an integrity error code, or
+  no answer within 25 s), or the server cannot verify the key registration
+  (`503 integrity_unavailable`), the call goes out as
+  `x-attest-assertion: unavailable:<code>` and the server's outage policy
+  decides: a device verified recently keeps working; a new install starts as
+  an unverified identity (no signup credits; purchases apply; spends,
+  rewards and restores wait); otherwise 503. A claim the server refuses
+  surfaces the device's own `SalesError.Network` (with `integrityErrorCode`),
+  as 1.4.3 did. A server that cannot be reached, or a failed verdict, is not
+  an outage and is not claimed.
+- The protocol is used only once the server advertised it (the attest
+  challenge's `playIntegrity.trustSeconds`, kept in the token store —
+  `TokenStore.readServerIntegrityTrust` / `writeServerIntegrityTrust`, new,
+  with defaults: a custom store just re-learns it after a relaunch).
+  `trustSeconds: 0` means a token per call; a challenge without the field
+  turns it all off again (e.g. a rolled-back server).
+
+### Notes
+- Classic requests, not standard ones, on purpose: Google meters classic
+  requests and standard *preparations* against one daily token quota, and
+  standard tokens can only be decoded on Google's servers, which a second
+  quota meters; with about a token a day per device, classic plus the
+  server's local decryption is the cheapest
+  (developer.android.com/google/play/integrity/setup).
+- New server code: `integrity_unavailable` (HTTP 503) — the server could not
+  ask Google about this device right now; retry later.
+- The SDK's identity preferences file gains one key,
+  `server_integrity_trust_seconds` (server configuration, harmless to back up).
+
 ## [1.4.3] - 2026-10-05
 
 Review fixes on top of 1.4.2 (neither was published). Source-compatible
