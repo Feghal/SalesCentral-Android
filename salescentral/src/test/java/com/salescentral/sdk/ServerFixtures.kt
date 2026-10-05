@@ -107,15 +107,22 @@ object ServerFixtures {
         }
     """.trimIndent()
 
-    /** An applied receipt (`receiptIngest.js` `ingestReceipts`, the final `out.applied.push`). */
+    /**
+     * An applied receipt (`receiptIngest.js`, the `ok: true` result). With
+     * [acknowledgedByServer], the additive `acknowledged: true` the server's
+     * acknowledge backstop adds when it acknowledged the purchase itself
+     * (droid T2, `applyVerifiedReceipt`).
+     */
     fun appliedOk(
         productId: String,
         token: String,
         orderId: String = "GPA.3300-0000-0000-00000",
         alreadyProcessed: Boolean = false,
+        acknowledgedByServer: Boolean = false,
     ): String = """
         { "ok": true, "transactionId": "$orderId", "originalTransactionId": "$token", "productId": "$productId",
-          "alreadyProcessed": $alreadyProcessed, "effects": [], "ownerResolutionSource": "app_account_token" }
+          "alreadyProcessed": $alreadyProcessed, "effects": [], "ownerResolutionSource": "app_account_token"
+          ${if (acknowledgedByServer) ", \"acknowledged\": true" else ""} }
     """.trimIndent()
 
     /**

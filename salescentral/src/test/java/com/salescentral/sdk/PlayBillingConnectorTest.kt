@@ -145,6 +145,34 @@ class PlayBillingConnectorTest {
     }
 
     @Test
+    fun `a subscription the server already acknowledged is not acknowledged again`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.transport.enqueue(
+            200,
+            ServerFixtures.applyResponse(ServerFixtures.appliedOk(weekly, "tok-1", acknowledgedByServer = true), tier = "pro"),
+        )
+
+        val result = rig.buy(weekly, FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true))
+
+        assertTrue(result is PurchaseResult.Success)
+        assertTrue("the server's acknowledge stands", rig.play.acknowledgeCalls().isEmpty())
+        assertEquals(PurchaseRecord.State.FINISHED, rig.ledger.get(PurchaseLedger.key("tok-1"))?.state)
+    }
+
+    @Test
+    fun `a token pack the server acknowledged is still consumed`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.transport.enqueue(
+            200,
+            ServerFixtures.applyResponse(ServerFixtures.appliedOk(tokens, "tok-1", acknowledgedByServer = true)),
+        )
+
+        rig.buy(tokens, FakePlayStore.purchase(tokens, "tok-1"))
+
+        assertEquals("acknowledged is not consumed: the pack could not be bought again", listOf("consume:tok-1"), rig.play.consumeCalls())
+    }
+
+    @Test
     fun `a transient rejection leaves the purchase unacknowledged and throws ReceiptUpload`() = rigTest { rig ->
         rig.bootstrap()
         rig.transport.enqueue(200, ServerFixtures.applyResponse(ServerFixtures.rejected("verification_failed", weekly, "tok-1")))

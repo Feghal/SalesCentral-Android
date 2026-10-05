@@ -308,6 +308,13 @@ data class AppliedReceipt(
     val alreadyProcessed: Boolean? = null,
     val effects: List<SalesAnyValue>? = null,
     val error: String? = null,
+    /**
+     * True when the server acknowledged this Google Play purchase itself
+     * (its acknowledge backstop, added alongside SDK 1.4.2); null when it did
+     * not say — then the SDK acknowledges it. A consumable is consumed either
+     * way.
+     */
+    val acknowledged: Boolean? = null,
 ) {
     companion object {
         internal fun fromJson(o: JSONObject): AppliedReceipt = AppliedReceipt(
@@ -320,6 +327,7 @@ data class AppliedReceipt(
                 (0 until arr.length()).map { SalesAnyValue.from(arr.opt(it)) }
             },
             error = JsonUtil.optString(o, "error"),
+            acknowledged = JsonUtil.optBool(o, "acknowledged"),
         )
     }
 }

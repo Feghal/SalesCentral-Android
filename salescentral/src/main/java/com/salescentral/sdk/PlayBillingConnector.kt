@@ -609,7 +609,8 @@ class PlayBillingConnector internal constructor(
                     waitsForNetwork = false,
                 )
                 ledger.put(key, applied)
-                finishAndRecord(purchase, key, applied)
+                val acknowledgedByServer = upload.result.applied.firstOrNull()?.acknowledged == true
+                finishAndRecord(purchase, key, applied, acknowledgedByServer)
             }
             is Upload.Terminal -> giveUp(key, record, upload.reason)
             is Upload.Retry -> {
@@ -630,9 +631,18 @@ class PlayBillingConnector internal constructor(
         return upload
     }
 
-    /** Acknowledge / consume [purchase] (the server applied it) and record the outcome. Under [processing]. */
-    private suspend fun finishAndRecord(purchase: Purchase, key: String, record: PurchaseRecord) {
-        when (val finished = finishWithPlay(purchase)) {
+    /**
+     * Acknowledge / consume [purchase] (the server applied it) and record the
+     * outcome. [acknowledgedByServer]: the server's upload answer said it
+     * acknowledged the purchase itself. Under [processing].
+     */
+    private suspend fun finishAndRecord(
+        purchase: Purchase,
+        key: String,
+        record: PurchaseRecord,
+        acknowledgedByServer: Boolean = false,
+    ) {
+        when (val finished = finishWithPlay(purchase, acknowledgedByServer)) {
             is Finish.Done -> ledger.put(key, record.copy(state = PurchaseRecord.State.FINISHED, lastError = null, waitsForNetwork = false))
             is Finish.Failed -> {
                 val failures = record.failures + 1
@@ -676,10 +686,16 @@ class PlayBillingConnector internal constructor(
      * developer.android.com/google/play/billing/errors); ITEM_NOT_OWNED means
      * nothing is left to finish (consumed, refunded or revoked). Only ever
      * called for a receipt the server APPLIED ([Upload.Applied]).
+     *
+     * Nothing to acknowledge when Play's copy says it is acknowledged, or the
+     * server said it acknowledged it ([acknowledgedByServer] — the server's
+     * acknowledge backstop, whose acknowledgement the device's purchase
+     * object predates). A consumable is consumed either way: acknowledged is
+     * not consumed, and only a consumed pack can be bought again.
      */
-    private suspend fun finishWithPlay(purchase: Purchase): Finish {
+    private suspend fun finishWithPlay(purchase: Purchase, acknowledgedByServer: Boolean = false): Finish {
         val consume = isConsumedOnPlay(purchase)
-        if (!consume && purchase.isAcknowledged) return Finish.Done
+        if (!consume && (purchase.isAcknowledged || acknowledgedByServer)) return Finish.Done
         var attempt = 0
         while (true) {
             val result = try {

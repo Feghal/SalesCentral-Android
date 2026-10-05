@@ -143,6 +143,13 @@ class ModelsTest {
         assertTrue(result.applied[0].ok)
         assertEquals("expired_transaction", result.applied[1].error)
         assertEquals("u1", result.user?.id)
+        assertEquals("absent: the SDK acknowledges itself", null, result.applied[0].acknowledged)
+    }
+
+    @Test
+    fun `an applied receipt says when the server acknowledged it`() {
+        val applied = AppliedReceipt.fromJson(JSONObject(ServerFixtures.appliedOk("p", "t", acknowledgedByServer = true)))
+        assertEquals(true, applied.acknowledged)
     }
 }
 
