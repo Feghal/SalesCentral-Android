@@ -232,6 +232,23 @@ class PlayPurchaseRetryTest {
     }
 
     @Test
+    fun `a Play Integrity quota error does not wait for the network`() = rigTest { rig ->
+        rig.bootstrap()
+        startObserving(rig)
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        // The attested upload could not get a Play Integrity token: over quota.
+        rig.transport.responder = { req ->
+            if (req.url.endsWith("/cccccccccccc")) throw SalesError.Network("play_integrity: TOO_MANY_REQUESTS (-8): quota", integrityErrorCode = -8) else null
+        }
+
+        runCatching { rig.buy(weekly, bought) }
+
+        assertEquals("backoff only: a reconnect does not lift a quota", null, rig.liveMonitor())
+        assertEquals(false, ledgerRecord(rig, "tok-1")?.waitsForNetwork)
+    }
+
+    @Test
     fun `retries stop once Play's 3-day window has passed`() = rigTest { rig ->
         rig.bootstrap()
         startObserving(rig)

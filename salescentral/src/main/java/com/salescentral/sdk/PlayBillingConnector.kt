@@ -7,6 +7,7 @@ import com.android.billingclient.api.BillingResult
 import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
+import com.google.android.play.core.integrity.model.IntegrityErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -936,5 +937,10 @@ class PlayBillingConnector internal constructor(
     }
 }
 
-/** A transport failure (offline, DNS, TLS) — worth retrying the moment the network returns. */
-private fun SalesError.isNetworkFailure(): Boolean = this is SalesError.Network
+/**
+ * A transport failure (offline, DNS, TLS), or Play Integrity's own
+ * NETWORK_ERROR — worth retrying the moment the network returns. Not a Play
+ * Integrity quota or device problem, which a reconnect does not fix.
+ */
+private fun SalesError.isNetworkFailure(): Boolean =
+    this is SalesError.Network && (integrityErrorCode == null || integrityErrorCode == IntegrityErrorCode.NETWORK_ERROR)
