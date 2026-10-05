@@ -25,6 +25,8 @@ internal class BillingTestRig(
     private val test: TestScope,
     val ledger: PurchaseLedger = InMemoryPurchaseLedger(),
     val play: FakePlayStore = FakePlayStore(),
+    /** The jitter draw; 0.5 = no jitter, so waits are exactly the schedule's. */
+    random: () -> Double = { 0.5 },
 ) {
     val transport = FakeTransport()
     val client = TestFixtures.client(transport)
@@ -40,6 +42,7 @@ internal class BillingTestRig(
         ledger = ledger,
         nowMs = { test.testScheduler.currentTime },
         reconnectMonitorFactory = { FakeReconnectMonitor().also { monitors += it } },
+        random = random,
     )
 
     /** Absorb the server's real catalog ([ServerFixtures.PRODUCTS_JSON]), as bootstrap does. */

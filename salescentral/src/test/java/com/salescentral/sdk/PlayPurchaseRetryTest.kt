@@ -248,6 +248,60 @@ class PlayPurchaseRetryTest {
     }
 
     @Test
+    fun `a rejection only an operator or a new identity can fix is retried on a slow cadence`() = rigTest { rig ->
+        // Fix round 1, M-3: each retry is a Play Integrity token; product_not_registered
+        // waits for the operator, ~40 retries over 3 days only spent quota.
+        rig.bootstrap()
+        startObserving(rig)
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        repeat(2) { rig.transport.enqueue(200, notApplied("product_not_registered", weekly, "tok-1")) }
+        runCatching { rig.buy(weekly, bought) }
+
+        advanceTimeBy(PlayBillingConnector.SLOW_RETRY_BACKOFF_MS[0] - 1_000)
+        runCurrent()
+        assertEquals("not on the 30 s / 2 min schedule", 1, rig.uploads().size)
+
+        advanceTimeBy(1_000) // exactly the first slow wait
+        runCurrent()
+        assertEquals(2, rig.uploads().size)
+        assertEquals(
+            "the next wait is the slow one's second step",
+            PlayBillingConnector.SLOW_RETRY_BACKOFF_MS[1],
+            ledgerRecord(rig, "tok-1")!!.retryAtMs - currentTime,
+        )
+    }
+
+    @Test
+    fun `retry waits are jittered by up to 20 percent`() {
+        assertEquals(30_000L, PlayBillingConnector.jittered(30_000, 0.5))
+        assertEquals(24_000L, PlayBillingConnector.jittered(30_000, 0.0))
+        assertEquals(35_999L, PlayBillingConnector.jittered(30_000, 0.99997))
+    }
+
+    @Test
+    fun `the retry loop draws the jitter`() = runTest {
+        val rig = BillingTestRig(this, random = { 0.0 }) // the earliest draw: 0.8 x the wait
+        try {
+            rig.bootstrap()
+            rig.connector.startObserving()
+            runCurrent()
+            val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+            rig.play.own(ProductType.SUBS, bought)
+            rig.transport.enqueue(200, notApplied("verification_failed", weekly, "tok-1"))
+            runCatching { rig.buy(weekly, bought) }
+
+            rig.transport.enqueue(200, applied(weekly, "tok-1"))
+            advanceTimeBy(PlayBillingConnector.RETRY_BACKOFF_MS[0] * 8 / 10 + 1)
+            runCurrent()
+
+            assertEquals(2, rig.uploads().size)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test
     fun `an upload lost to the network is retried as soon as the network returns`() = rigTest { rig ->
         rig.bootstrap()
         startObserving(rig)

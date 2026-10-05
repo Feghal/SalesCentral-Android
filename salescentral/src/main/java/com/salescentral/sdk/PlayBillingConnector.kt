@@ -23,6 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
 
 /**
  * Owns the Google Play [BillingClient] — the Android analog of the iOS
@@ -45,15 +46,19 @@ import java.util.concurrent.atomic.AtomicBoolean
  * ## Retries
  * Play's own purchase list is the durable queue: a purchase stays listed
  * until it is acknowledged, consumed or refunded. A sweep walks that list and
- * handles every purchase still unfinished — on launch (after bootstrap), on
- * every return to the foreground (Google: "call queryPurchasesAsync() in your
- * app's onResume()"), when the network returns after a network failure, and on
- * a backoff timer ([RETRY_BACKOFF_MS]) while the process lives. A
+ * handles every purchase still unfinished — once any bootstrap succeeded (or
+ * a purchase ran with a user), on every return to the foreground (Google:
+ * "call queryPurchasesAsync() in your app's onResume()"), when the network
+ * returns after a network failure, and on a jittered backoff timer
+ * ([RETRY_BACKOFF_MS]; [SLOW_RETRY_BACKOFF_MS] for what only an operator or
+ * identity change can fix) while the process lives. A
  * [PurchaseLedger] remembers per purchase what Play cannot: that the server
  * already applied it (the next attempt only acknowledges — no second upload),
  * when the next upload is due, and that it was rejected for good (never
- * uploaded again; Google refunds it). Retries stop when Play's 3-day
- * acknowledgement window ([ACK_WINDOW_MS]) has passed. The server is
+ * uploaded again; Google refunds it). Uploads stop when Play's 3-day
+ * acknowledgement window ([ACK_WINDOW_MS]) has passed; finishing a purchase
+ * the server applied goes on for as long as Play lists it unfinished. Play
+ * Integrity and Play calls are bounded (25 s / 20 s). The server is
  * idempotent on the transaction id, so a retry cannot grant twice.
  *
  * Owned by [SalesCentral]; you don't normally construct this directly.
@@ -70,6 +75,8 @@ class PlayBillingConnector internal constructor(
     private val nowMs: () -> Long = System::currentTimeMillis,
     /** Watches for the network coming back while a retry waits for it; null = never watch. */
     private val reconnectMonitorFactory: (() -> ReconnectMonitor)? = null,
+    /** The jitter draw in [0, 1) (see [jittered]); the tests pass 0.5 — no jitter. */
+    private val random: () -> Double = { Random.nextDouble() },
 ) {
 
     constructor(
@@ -266,7 +273,7 @@ class PlayBillingConnector internal constructor(
      */
     private fun sweepFailed() {
         sweepFailures++
-        notBeforeMs = nowMs() + backoffMs(sweepFailures)
+        notBeforeMs = nowMs() + retryDelayMs(sweepFailures)
         reschedule()
         scheduleTimer(notBeforeMs)
     }
@@ -732,18 +739,19 @@ class PlayBillingConnector internal constructor(
             is Upload.Terminal -> giveUp(key, record, upload.reason)
             is Upload.Retry -> {
                 val failures = record.failures + 1
+                val wait = retryDelayMs(failures, slow = upload.cause.code in OPERATOR_FIX_CODES)
                 ledger.put(
                     key,
                     record.copy(
                         // Never downgrade: a record the server applied stays applied.
                         state = if (record.state == PurchaseRecord.State.APPLIED) PurchaseRecord.State.APPLIED else PurchaseRecord.State.NOT_APPLIED,
                         failures = failures,
-                        retryAtMs = now + backoffMs(failures),
+                        retryAtMs = now + wait,
                         lastError = upload.cause.code ?: upload.cause.javaClass.simpleName,
                         waitsForNetwork = upload.cause.isNetworkFailure(),
                     ),
                 )
-                SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${record.productId} not applied (${upload.cause.message}); retry #$failures in ${backoffMs(failures) / 1000}s")
+                SalesLog.warn(SalesLog.Category.OBSERVER, "purchase ${record.productId} not applied (${upload.cause.message}); retry #$failures in ${wait / 1000}s")
             }
         }
         return upload
@@ -769,7 +777,7 @@ class PlayBillingConnector internal constructor(
                     record.copy(
                         state = PurchaseRecord.State.APPLIED,
                         failures = failures,
-                        retryAtMs = nowMs() + backoffMs(failures),
+                        retryAtMs = nowMs() + retryDelayMs(failures),
                         lastError = "billing_${finished.code}",
                         waitsForNetwork = finished.code == BillingClient.BillingResponseCode.NETWORK_ERROR ||
                             finished.code == BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
@@ -860,6 +868,10 @@ class PlayBillingConnector internal constructor(
     }
 
     private fun productIdOf(purchase: Purchase): String = purchase.products.firstOrNull() ?: ""
+
+    /** The next wait after [failures] in a row: the schedule's step, jittered. */
+    private fun retryDelayMs(failures: Int, slow: Boolean = false): Long =
+        jittered(if (slow) slowBackoffMs(failures) else backoffMs(failures), random())
 
     private fun windowPassed(record: PurchaseRecord, now: Long): Boolean =
         now >= record.firstSeenAtMs + ACK_WINDOW_MS
@@ -1010,11 +1022,12 @@ class PlayBillingConnector internal constructor(
 
         /**
          * Waits between attempts on one purchase: after the 1st failure 30 s,
-         * then 2 min, 10 min, 30 min, 1 h, then every 2 h. Every upload is an
-         * asserted call — one Play Integrity token — so a purchase the server
-         * keeps refusing costs at most ~40 over the 3-day window, and only
-         * while the app runs. A network failure skips the wait when the
-         * network returns.
+         * then 2 min, 10 min, 30 min, 1 h, then every 2 h, each spread ±20%
+         * ([jittered]). Every upload is an asserted call — one Play Integrity
+         * token — so a purchase the server keeps refusing costs at most ~40
+         * over the 3-day window, and only while the app runs; a code only an
+         * operator or identity change can fix takes [SLOW_RETRY_BACKOFF_MS]
+         * (~11). A network failure skips the wait when the network returns.
          */
         val RETRY_BACKOFF_MS: LongArray = longArrayOf(
             30_000, 120_000, 600_000, 1_800_000, 3_600_000, 7_200_000,
@@ -1022,6 +1035,38 @@ class PlayBillingConnector internal constructor(
 
         fun backoffMs(failures: Int): Long =
             RETRY_BACKOFF_MS[(failures - 1).coerceIn(0, RETRY_BACKOFF_MS.size - 1)]
+
+        /**
+         * Waits for a rejection only an operator or a new identity can fix
+         * ([OPERATOR_FIX_CODES]) — 10 min, 1 h, 4 h, then every 8 h: about 11
+         * uploads (Play Integrity tokens) over the 3-day window instead of ~40
+         * (fix round 1, M-3).
+         */
+        val SLOW_RETRY_BACKOFF_MS: LongArray = longArrayOf(600_000, 3_600_000, 14_400_000, 28_800_000)
+
+        /**
+         * The server's codes that no retry alone can fix: the operator must
+         * register the product or correct the package name, or the right
+         * identity must upload it (the sandbox / ownership boundary, a
+         * transaction recorded on another account).
+         */
+        val OPERATOR_FIX_CODES: Set<String> = setOf(
+            "product_not_registered",
+            "package_name_mismatch",
+            "ownership_boundary",
+            "production_receipt_on_sandbox_user",
+            "transaction_owner_mismatch",
+        )
+
+        fun slowBackoffMs(failures: Int): Long =
+            SLOW_RETRY_BACKOFF_MS[(failures - 1).coerceIn(0, SLOW_RETRY_BACKOFF_MS.size - 1)]
+
+        /**
+         * [delayMs] spread by ±20% — [r] is a draw in [0, 1), 0.5 leaves it as
+         * is — so devices that failed together (an outage, a quota) do not all
+         * retry in the same second.
+         */
+        fun jittered(delayMs: Long, r: Double): Long = (delayMs * (0.8 + 0.4 * r)).toLong()
 
         /**
          * How long one Play acknowledge / consume / purchase or product query
