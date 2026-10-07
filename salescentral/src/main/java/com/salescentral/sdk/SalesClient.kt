@@ -1085,20 +1085,57 @@ class SalesClient(
     private var deviceKeyUnavailable = false
 
     /**
+     * This device's own SDK state (1.6.2): the Keystore retry date and the
+     * device key's failure count, in the no-backup directory so a backup
+     * restored onto another phone carries none of it ([DeviceLocalStore]).
+     * In memory when there is no Context; tests set their own.
+     */
+    internal var deviceLocal: DeviceLocalStore =
+        androidContext?.noBackupFilesDir?.let { FileDeviceLocalStore(java.io.File(it, DEVICE_LOCAL_FILE)) }
+            ?: InMemoryDeviceLocalStore()
+
+    /**
      * May the SDK try to create a device key now? Not after a failure in this
-     * process, nor — since 1.6.1, persisted in the token store — within
-     * [DEVICE_KEY_RETRY_MS] of a failure in an earlier one: a broken Keystore
-     * would otherwise cost a registration (about two tokens) at every launch.
+     * process, nor within [DEVICE_KEY_RETRY_MS] of a failure in an earlier one
+     * on this device (1.6.1; kept off backups since 1.6.2, [deviceLocal]): a
+     * broken Keystore would otherwise cost a registration (about two tokens)
+     * at every launch.
      */
     private fun deviceKeysAllowed(): Boolean =
-        !deviceKeyUnavailable && (tokenStore.readDeviceKeyRetryAt() ?: 0L) <= clock.millis()
+        !deviceKeyUnavailable && (deviceLocal.getLong(DL_RETRY_AT) ?: 0L) <= clock.millis()
 
     private fun noteDeviceKey(created: Boolean) {
         if (created) {
-            if (tokenStore.readDeviceKeyRetryAt() != null) tokenStore.writeDeviceKeyRetryAt(null)
+            if (deviceLocal.getLong(DL_RETRY_AT) != null) deviceLocal.put(mapOf(DL_RETRY_AT to null))
         } else {
             deviceKeyUnavailable = true
-            tokenStore.writeDeviceKeyRetryAt(clock.millis() + DEVICE_KEY_RETRY_MS)
+            deviceLocal.put(mapOf(DL_RETRY_AT to clock.millis() + DEVICE_KEY_RETRY_MS))
+        }
+    }
+
+    /**
+     * The Keystore failed to read or use [keyId]'s device key (1.6.2). Usually
+     * transient — the call fails, the key is kept — but some OS updates leave a
+     * key whose alias is there and whose key blob is not usable, for good, and
+     * keeping that key would fail every asserted call forever. So after
+     * [DEVICE_KEY_LOST_AFTER_FAILURES] consecutive failures spanning at least
+     * [DEVICE_KEY_LOST_AFTER_MS] — counted on this device, across launches —
+     * the key counts as lost. True = discard it and register a new one (one
+     * verdict).
+     */
+    private fun deviceKeyFailedForGood(keyId: String): Boolean {
+        val now = clock.millis()
+        val same = deviceLocal.getString(DL_FAILING_KEY) == keyId
+        val count = (if (same) deviceLocal.getLong(DL_FAILURES) ?: 0L else 0L) + 1
+        val since = if (same) deviceLocal.getLong(DL_FAILING_SINCE) ?: now else now
+        deviceLocal.put(mapOf(DL_FAILING_KEY to keyId, DL_FAILURES to count, DL_FAILING_SINCE to since))
+        return count >= DEVICE_KEY_LOST_AFTER_FAILURES && now - since >= DEVICE_KEY_LOST_AFTER_MS
+    }
+
+    /** The device key signed: whatever failed before was transient. */
+    private fun clearDeviceKeyFailures() {
+        if (deviceLocal.getString(DL_FAILING_KEY) != null) {
+            deviceLocal.put(mapOf(DL_FAILING_KEY to null, DL_FAILURES to null, DL_FAILING_SINCE to null))
         }
     }
 
@@ -1132,8 +1169,23 @@ class SalesClient(
      */
     private suspend fun discardAttestKey(keyId: String) {
         if (tokenStore.readAttestKeyId() == keyId) tokenStore.clearAttestKeyId()
+        if (deviceLocal.getString(DL_FAILING_KEY) == keyId) clearDeviceKeyFailures()
         attestService.deleteDeviceKey(keyId)
     }
+
+    /**
+     * A Keystore that could not read [keyId]'s device key right now: fail the
+     * call and keep the key — unless it has kept failing long enough to count
+     * as lost ([deviceKeyFailedForGood]), which is [AttestKeyInvalidatedException]:
+     * the caller discards the key and registers a new one.
+     */
+    private fun unreadableDeviceKey(keyId: String, cause: Exception): Exception =
+        if (deviceKeyFailedForGood(keyId)) {
+            SalesLog.warn(SalesLog.Category.SDK, "the device key stayed unusable ($DEVICE_KEY_LOST_AFTER_FAILURES+ failures over ${DEVICE_KEY_LOST_AFTER_MS / 60_000} min: ${cause.javaClass.simpleName}) — registering a new key")
+            AttestKeyInvalidatedException("the device key for $keyId stayed unusable", cause)
+        } else {
+            keystoreError(cause)
+        }
 
     private suspend fun fetchAttestChallenge(): String {
         val resp = request(
@@ -1355,20 +1407,24 @@ class SalesClient(
         if (serverIntegrityTrust == null || !attestService.supportsDeviceKey) return null
         return when (val state = deviceKeyState(keyId)) {
             is DeviceKeyState.Missing -> null
-            is DeviceKeyState.Unreadable -> throw keystoreError(state.cause)
+            is DeviceKeyState.Unreadable -> throw unreadableDeviceKey(keyId, state.cause)
             is DeviceKeyState.Present -> signWithDeviceKey(keyId, clientDataHash)
         }
     }
 
-    /** The device key's signature; only a key gone for good is [AttestKeyInvalidatedException]. */
+    /**
+     * The device key's signature; only a key gone for good — or one that has
+     * kept failing long enough to count as lost (1.6.2) — is
+     * [AttestKeyInvalidatedException].
+     */
     private suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray = try {
-        attestService.signWithDeviceKey(keyId, data)
+        attestService.signWithDeviceKey(keyId, data).also { clearDeviceKeyFailures() }
     } catch (e: AttestKeyInvalidatedException) {
         throw e
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        throw keystoreError(e)
+        throw unreadableDeviceKey(keyId, e)
     }
 
     /**
@@ -1395,13 +1451,24 @@ class SalesClient(
         )
     }
 
-    /** The stored key, when it has a device key to sign with (a Keystore that cannot tell right now fails the call). */
+    /**
+     * The stored key, when it has a device key to sign with. A Keystore that
+     * cannot tell right now fails the call — unless the key has kept failing
+     * long enough to count as lost (1.6.2): it is then dropped, and the call
+     * goes on without one.
+     */
     private suspend fun signingKeyId(): String? {
         val keyId = tokenStore.readAttestKeyId() ?: return null
         return when (val state = deviceKeyState(keyId)) {
             is DeviceKeyState.Present -> keyId
             is DeviceKeyState.Missing -> null
-            is DeviceKeyState.Unreadable -> throw keystoreError(state.cause)
+            is DeviceKeyState.Unreadable -> when (val e = unreadableDeviceKey(keyId, state.cause)) {
+                is AttestKeyInvalidatedException -> {
+                    discardAttestKey(keyId)
+                    null
+                }
+                else -> throw e
+            }
         }
     }
 
@@ -1448,7 +1515,14 @@ class SalesClient(
         // A Keystore that cannot tell right now: fail the call and keep the key
         // (1.6.1). Replacing it would cost a registration and orphan the key;
         // going on without its signature, the server would refuse the token.
-        if (keyState is DeviceKeyState.Unreadable) throw keystoreError(keyState.cause)
+        // A key that has kept failing long enough counts as lost (1.6.2): it is
+        // dropped here, and this call registers a new one.
+        if (keyState is DeviceKeyState.Unreadable && storedKey != null) {
+            when (val e = unreadableDeviceKey(storedKey, keyState.cause)) {
+                is AttestKeyInvalidatedException -> discardAttestKey(storedKey)
+                else -> throw e
+            }
+        }
         if (storedKey != null && keyState === DeviceKeyState.Missing && trustSeconds > 0 && deviceKeysAllowed()) {
             // A key registered before 1.6.0, or whose device key is gone:
             // register one with a device key — one token, once — so the calls
@@ -1502,6 +1576,23 @@ class SalesClient(
 
         /** After the Keystore failed to make a device key, try again after this long (1.6.1): weekly, not every launch. */
         const val DEVICE_KEY_RETRY_MS: Long = 7L * 24 * 3600 * 1000
+
+        /** The no-backup file holding [deviceLocal] (1.6.2). */
+        const val DEVICE_LOCAL_FILE = "salescentral-device.properties"
+
+        /**
+         * A device key that fails to read or sign this many times in a row,
+         * over at least [DEVICE_KEY_LOST_AFTER_MS], counts as lost (1.6.2): a
+         * transient Keystore problem is gone well within an hour.
+         */
+        const val DEVICE_KEY_LOST_AFTER_FAILURES = 3L
+        const val DEVICE_KEY_LOST_AFTER_MS: Long = 3600L * 1000
+
+        // [deviceLocal] keys.
+        const val DL_RETRY_AT = "device_key_retry_at_ms"
+        const val DL_FAILING_KEY = "device_key_failing_key"
+        const val DL_FAILURES = "device_key_failures"
+        const val DL_FAILING_SINCE = "device_key_failing_since_ms"
 
         /**
          * Google's "retry with exponential backoff" codes

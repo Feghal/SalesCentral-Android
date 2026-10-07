@@ -92,6 +92,9 @@ class IntegrityTrustTest {
         /** The Keystore cannot be read / cannot sign right now (a transient failure, not a lost key). */
         var readFails: Exception? = null
         var signFails: Exception? = null
+        /** …or only for these keys: a key stuck unreadable / unusable (e.g. after an OS update), its replacement fine. */
+        val readFailsFor = Collections.synchronizedSet(mutableSetOf<String>())
+        val signFailsFor = Collections.synchronizedSet(mutableSetOf<String>())
         var nextKey = 0
 
         override suspend fun generateKey(): String = "new-key-${++nextKey}"
@@ -117,10 +120,12 @@ class IntegrityTrustTest {
         }
         override suspend fun deviceKeyPublic(keyId: String): ByteArray? {
             readFails?.let { throw it }
+            if (keyId in readFailsFor) throw java.security.KeyStoreException("invalid key blob")
             return keys[keyId]?.public?.encoded
         }
         override suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray {
             signFails?.let { throw it }
+            if (keyId in signFailsFor) throw java.security.ProviderException("Keystore operation failed")
             val pair = keys[keyId] ?: throw AttestKeyInvalidatedException("device key gone")
             return Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(data); sign() }
         }
@@ -255,11 +260,21 @@ class IntegrityTrustTest {
         val attest = Attest()
         val server = Server(attest)
         val clock = MutableClock(Instant.parse("2026-10-07T12:00:00Z"))
+        /** This device's own SDK state (the no-backup directory on a phone): it outlives a process, not a restore. */
+        val device = InMemoryDeviceLocalStore()
         val scope = CoroutineScope(StandardTestDispatcher(test.testScheduler) + SupervisorJob())
         val client = newClient()
 
-        /** A new process on the same device (a cold start): same stores, fresh in-memory state. */
-        fun newClient() = SalesClient(TestFixtures.config(store), server, attestService = attest, clock = clock).also { it.requestScope = scope }
+        /**
+         * A new process (a cold start): same stores, fresh in-memory state. With
+         * a fresh [deviceLocal], the app's data restored onto ANOTHER phone: the
+         * token store comes back with Auto Backup, the device state does not.
+         */
+        fun newClient(deviceLocal: DeviceLocalStore = device) =
+            SalesClient(TestFixtures.config(store), server, attestService = attest, clock = clock).also {
+                it.requestScope = scope
+                it.deviceLocal = deviceLocal
+            }
     }
 
     /**
@@ -508,6 +523,100 @@ class IntegrityTrustTest {
         assertTrue(replacement != current)
         assertNotNull("a new key, with a device key", rig.attest.deviceKeyPublic(replacement))
     }
+
+    // ------------------------------------------------------------------
+    // 1.6.2: a key that stays unusable, and the device state off backups (fix round 3, N1/N5)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a device key the Keystore keeps failing to read is replaced after 3 failures spanning an hour`() =
+        rigTest(advertised = 86_400) { rig ->
+            rig.attest.readFailsFor += "stored-key" // e.g. "invalid key blob" after an OS update: the alias is there, the key is not usable
+            repeat(2) { i ->
+                val thrown = runCatching { rig.client.spendCredits(1, "f$i") }.exceptionOrNull()
+                assertTrue("failure $i stays retryable: $thrown", thrown is SalesError.Network && thrown.integrityErrorCode == null)
+                rig.clock.now = rig.clock.now.plus(Duration.ofMinutes(20))
+            }
+            assertTrue("kept so far", rig.server.calls(ATTEST_KEY).isEmpty())
+
+            rig.clock.now = rig.clock.now.plus(Duration.ofMinutes(30)) // 70 min after the first failure
+            val credits = rig.newClient().spendCredits(1, "after") // the count survives a cold start
+
+            assertEquals(5, credits.balance)
+            assertEquals("one new key — one verdict", 1, rig.server.calls(ATTEST_KEY).size)
+            val replacement = rig.store.readAttestKeyId()!!
+            assertTrue(replacement != "stored-key")
+            assertNotNull("with a device key", rig.attest.deviceKeyPublic(replacement))
+            assertTrue("the stuck key's alias is deleted", rig.attest.deleted.contains("stored-key"))
+            assertTrue(rig.server.badSignatures.isEmpty())
+        }
+
+    @Test
+    fun `failures within an hour keep the key`() = rigTest(advertised = 86_400) { rig ->
+        rig.attest.readFailsFor += "stored-key"
+        repeat(5) { i ->
+            val thrown = runCatching { rig.client.spendCredits(1, "f$i") }.exceptionOrNull()
+            assertTrue("$thrown", thrown is SalesError.Network)
+            rig.clock.now = rig.clock.now.plus(Duration.ofMinutes(10))
+        }
+
+        assertTrue("5 failures in 50 minutes: a transient Keystore problem, not a lost key", rig.server.calls(ATTEST_KEY).isEmpty())
+        assertEquals("stored-key", rig.store.readAttestKeyId())
+        assertTrue(rig.attest.deleted.isEmpty())
+    }
+
+    @Test
+    fun `a success in between starts the count again`() = rigTest(advertised = 86_400) { rig ->
+        rig.attest.readFailsFor += "stored-key"
+        repeat(2) { i ->
+            runCatching { rig.client.spendCredits(1, "f$i") }
+            rig.clock.now = rig.clock.now.plus(Duration.ofMinutes(20))
+        }
+        rig.attest.readFailsFor -= "stored-key"
+        rig.client.spendCredits(1, "works")
+        rig.clock.now = rig.clock.now.plus(Duration.ofHours(2))
+        rig.attest.readFailsFor += "stored-key"
+
+        val thrown = runCatching { rig.client.spendCredits(1, "again") }.exceptionOrNull()
+
+        assertTrue("one failure since the success: kept — $thrown", thrown is SalesError.Network)
+        assertTrue(rig.server.calls(ATTEST_KEY).isEmpty())
+        assertEquals("stored-key", rig.store.readAttestKeyId())
+    }
+
+    @Test
+    fun `a device key the Keystore keeps failing to use is replaced too`() = rigTest(advertised = 86_400) { rig ->
+        rig.server.trusted = true
+        rig.attest.signFailsFor += "stored-key"
+        repeat(2) { i ->
+            val thrown = runCatching { rig.client.spendCredits(1, "f$i") }.exceptionOrNull()
+            assertTrue("$thrown", thrown is SalesError.Network && thrown.integrityErrorCode == null)
+            rig.clock.now = rig.clock.now.plus(Duration.ofMinutes(40))
+        }
+
+        assertEquals(5, rig.client.spendCredits(1, "after").balance)
+
+        assertEquals(1, rig.server.calls(ATTEST_KEY).size)
+        assertTrue(rig.attest.deleted.contains("stored-key"))
+        assertTrue(rig.store.readAttestKeyId() != "stored-key")
+    }
+
+    @Test
+    fun `the Keystore retry date does not ride a restore onto another phone`() =
+        rigTest(deviceKey = false, advertised = 86_400) { rig ->
+            rig.attest.deviceKeysWork = false
+            rig.client.spendCredits(1, "a") // this phone's Keystore cannot make keys: try again in a week
+            rig.newClient().spendCredits(1, "b") // this phone, a cold start: no new attempt
+            assertEquals(1, rig.server.calls(ATTEST_KEY).size)
+
+            // The app's data restored onto another phone (Auto Backup): the token
+            // store — key id, session — comes back; this device's state does not.
+            rig.attest.deviceKeysWork = true
+            rig.newClient(deviceLocal = InMemoryDeviceLocalStore()).spendCredits(1, "c")
+
+            assertEquals("the new phone makes its device key at once", 2, rig.server.calls(ATTEST_KEY).size)
+            assertNotNull(rig.attest.deviceKeyPublic(rig.store.readAttestKeyId()!!))
+        }
 
     @Test
     fun `calls queued behind a stale trust share the one token it costs`() = rigTest(advertised = 86_400) { rig ->
