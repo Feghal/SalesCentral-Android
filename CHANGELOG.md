@@ -4,7 +4,51 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
-## [1.6.0] - 2026-10-07
+## [1.6.1] - 2026-10-07
+
+Play Integrity at scale, second security review. Supersedes 1.6.0, which was never published. Pairs with a
+SalesCentral server at or after `cbaff07` (2026-10-07); against a server that does not advertise the protocol
+it behaves exactly like 1.4.3. Source-compatible with 1.4.3: the `DeviceAttestService` device-key members
+added in 1.6.0 (never published) are now `suspend`, and `deleteDeviceKey` is new — all with defaults; the
+`TokenStore` gains a defaulted pair; nothing removed.
+
+### Changed
+- **Token calls are signed too.** A key registered with a device key signs every call that carries a Play
+  Integrity token, not only the ones riding the trust: `x-attest-assertion: <base64 token>.<base64 signature>`
+  over the same clientDataHash. The server checks it before it spends a decode, so a stolen session token plus
+  a token minted on another device no longer passes as this phone. A key without a device key (registered by
+  SDK 1.5 or older), and any call to a server that does not speak the protocol, carry the token alone, as before.
+- **No second, claim call after a 503.** A token the server could not verify (`503 integrity_unavailable`) is
+  the answer: the server weighed its outage grace on that signed call itself. (1.6.0 followed it with a signed
+  `unavailable:0` claim.)
+- **The Keystore off the calling thread.** Creating, reading, signing with and deleting device keys runs on
+  `Dispatchers.IO` — they are blocking IPCs (generating a key in the TEE can take hundreds of milliseconds), and
+  a credit spend may be called from the main thread.
+- **A busy Keystore is not a lost key.** A device key the Keystore cannot read or use right now fails the call
+  with `SalesError.Network` (`android_keystore: …`, no `integrityErrorCode`) and is kept; only a key that is not
+  there, or that the platform invalidated for good, is replaced. (1.6.0 replaced it on any read failure — a
+  registration and an orphaned key each time.)
+- **A broken Keystore is retried weekly, not at every launch.** When the Keystore cannot create a device key
+  the SDK remembers it in the token store (`device_key_retry_at_ms` in the default store) and carries a token
+  on every call for a week before trying again. (1.6.0 forgot at every cold start and re-registered — about
+  two tokens and an orphaned server record per launch.)
+- **Replaced device keys are deleted**: when a key is replaced (its device key lost, the server no longer
+  knowing it, an older SDK's key) and when a registration fails after its device key was made.
+
+### What the server does with it (central_sales_rest cbaff07)
+- A token call on a key with a device key needs that key's signature (`401 unknown_attest_key` without it, on
+  which every SDK registers a key of its own; `401 invalid_assertion` for a wrong one).
+- Outage grace and admission only while the server itself sees Google failing on registered devices' tokens.
+- In production, an app without the Play Integrity response-encryption keys refuses Play Integrity (`403
+  attest_config_missing`) unless the operator opts in to Google decodes.
+
+### Notes
+- The Keystore path itself still runs only on a device: smoke-test a release build (GO AI's T4).
+
+## [1.6.0] - 2026-10-07 (not published — superseded by 1.6.1)
+
+Its token calls were unsigned, and it followed a 503 with a claim call; servers from `cbaff07` refuse an
+unsigned token on a key registered with a device key. Kept here for the record.
 
 Play Integrity at scale, security-reviewed: trust bound to a device key. Supersedes 1.5.0, which was never
 published. Pairs with a SalesCentral server at or after `6fa85bc` (2026-10-07). Against an older server it
