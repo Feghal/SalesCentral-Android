@@ -66,7 +66,7 @@ refuses Play Integrity for an app without them — every call answers
 explicitly opted in to Google decodes in that card. Free trials and actual
 paid prices are resolved via the Play `orders` API automatically.
 
-### Play Integrity: trust and outages (1.6.1)
+### Play Integrity: trust and outages (1.6.2)
 
 A SalesCentral server from 2026-10 on trusts a device for a while after a
 good Play Integrity verdict (admin → Settings → Android → **Play Integrity:
@@ -90,12 +90,17 @@ registered by an older SDK are replaced once, at the first call that could
 ride the trust (two or three tokens, then none). Nothing to configure in the
 app.
 
-The Keystore (1.6.1): every Keystore operation runs off the calling thread;
+The Keystore (1.6.1+): every Keystore operation runs off the calling thread;
 a device key the Keystore cannot read or use right now fails the call with
 `SalesError.Network` (message `android_keystore: …`, no `integrityErrorCode`)
-and is kept — retry later; a device key that is gone is replaced (and the old
-one deleted); a Keystore that cannot create keys at all is retried weekly
-(the device carries a token on every call meanwhile), not at every launch.
+and is kept — retry later; one that keeps failing (3 times in a row over at
+least an hour, counted across launches — e.g. a key some OS update left
+unusable) is treated as lost (1.6.2); a device key that is gone is replaced
+(and the old one deleted); a Keystore that cannot create keys at all is
+retried weekly (the device carries a token on every call meanwhile), not at
+every launch. What the SDK knows about the device's Keystore is kept in the
+no-backup directory (1.6.2), so a backup restored onto another phone starts
+clean.
 
 When Play cannot issue a token for one of Google's **retryable** reasons
 (`-3` NETWORK_ERROR, `-8` TOO_MANY_REQUESTS — the app's daily quota,
@@ -156,7 +161,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.6.1")
+    implementation("com.github.Feghal:SalesCentral-Android:1.6.2")
 }
 ```
 
@@ -590,7 +595,7 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (266)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (276)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 

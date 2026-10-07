@@ -4,6 +4,29 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.6.2] - 2026-10-07
+
+Play Integrity at scale, final review follow-ups. Same wire protocol and server as 1.6.1 (pairs with
+SalesCentral `cbaff07` or later); source-compatible with 1.6.1.
+
+### Fixed
+- **A device key the Keystore never reads or uses again is replaced.** Some OS updates leave a key whose alias is
+  still there and whose key blob is not usable ("invalid key blob"). 1.6.1 rightly kept a key the Keystore could
+  not serve right now, but it kept that one forever too, failing every attested call (no spends, rewards or
+  purchase uploads) until the app's data was cleared. Now a device key that fails to read or sign **3 times in a
+  row over at least an hour** — counted on the device, across launches — is treated as lost: deleted, and a new
+  key registered (one Play Integrity verdict). Any success starts the count again, so a Keystore that is merely
+  busy still costs nothing.
+- **The Keystore retry date no longer rides backups.** 1.6.1 kept "this device's Keystore cannot make keys, try
+  again in a week" in the app's SharedPreferences, which Auto Backup restores onto other phones. It now lives,
+  with the failure count above, in a small file in `Context.getNoBackupFilesDir()`
+  (`salescentral-device.properties`), which backups never carry; a restored install starts clean. The value
+  1.6.1 left in the preferences is removed. (A client built without a Context keeps it in memory.)
+
+### Deprecated
+- `TokenStore.readDeviceKeyRetryAt()` / `writeDeviceKeyRetryAt()` (added in 1.6.1): no longer used — the SDK keeps
+  device state off backups itself.
+
 ## [1.6.1] - 2026-10-07
 
 Play Integrity at scale, second security review. Supersedes 1.6.0, which was never published. Pairs with a
