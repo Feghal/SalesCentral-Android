@@ -63,43 +63,58 @@ into the same admin card — integrity tokens are then verified locally
 (no decodeIntegrityToken API quota). Free trials and actual paid prices
 are resolved via the Play `orders` API automatically.
 
-### Play Integrity: trust and outages (1.5.0)
+### Play Integrity: trust and outages (1.6.0)
 
 A SalesCentral server from 2026-10 on trusts a device for a while after a
 good Play Integrity verdict (admin → Settings → Android → **Play Integrity:
-trust and outages**; 24 h by default). The SDK then sends an attested call
-that carries the user's session — a bootstrap after the first, a credit
-spend, a reward claim, a purchase upload — with the device key alone, and
-mints one Play Integrity token only when the server answers that the trust
-is missing or stale, retrying the call once. A typical active device needs
-about **one token a day**: two on the first launch (registering the key,
-creating the identity), one per restore. The SDK learns from the attest
-challenge that the server speaks this protocol and keeps that in its
-preferences; against an older server it requests a token per call, as
-1.4.x did. Nothing to configure in the app.
+trust and outages**; 24 h by default) — for calls that the device itself
+signs. At registration the SDK creates a **device key** in the Android
+Keystore (EC P-256, never exportable, not carried by backups) and binds it
+into that registration's verdict. An attested call that carries the user's
+session — a bootstrap after the first, a credit spend, a reward claim, a
+purchase upload — then goes out signed by that key over a fresh challenge
+and the exact body: one cheap extra request for the challenge, no Play
+Integrity token. Only when the server answers that the trust is missing or
+stale does the SDK mint one token and retry the call. A typical active
+device needs about **one token a day**: two on the first launch (registering
+the key, creating the identity), one per restore. A copied session token or
+key id is worth nothing off the phone. The SDK learns from the attest
+challenge that the server speaks this protocol (`playIntegrity.version` ≥ 2)
+and keeps that in its preferences; against an older server it requests a
+token per call, as 1.4.x did. Keys registered by an older SDK are replaced
+once, at the first call that could ride the trust (two or three tokens, then
+none). Nothing to configure in the app.
 
-When Play cannot issue a token (Google down, the app's daily quota used up,
-no answer within 25 s, an outdated Play Store …) the call tells the server
-so instead of failing on the device, and the server's outage policy decides:
+When Play cannot issue a token for one of Google's **retryable** reasons
+(`-3` NETWORK_ERROR, `-8` TOO_MANY_REQUESTS — the app's daily quota,
+`-12` GOOGLE_SERVER_UNAVAILABLE, `-17` CLIENT_TRANSIENT_ERROR, `-100`
+INTERNAL_ERROR, or no answer within 25 s), the call tells the server so —
+signed by the device key — and the server's outage policy decides:
 
 - a device verified within the trust window plus a grace period (72 h by
   default) keeps working as before;
-- otherwise a new install still starts — as an *unverified* identity: no
-  signup credits, Play purchases upload and apply, but credit spends, reward
-  claims and restores wait until a verdict is possible. Those throw the
-  device's own `SalesError.Network` (with `integrityErrorCode`), or
+- a new install (no device key registered yet) starts as an *unverified*
+  identity only while the server itself sees Google failing — no signup
+  credits until its first good verdict, which then grants them once; Play
+  purchases upload and apply; credit spends, reward claims and restores wait;
+- otherwise, or when the operator chose to refuse: the call fails with the
+  device's own `SalesError.Network` (`integrityErrorCode` set), or
   `SalesError.Http(503, "integrity_unavailable")` when the server could not
-  ask Google; retry later;
-- an operator can set the policy to refuse instead (503 until Google answers).
+  ask Google. Retry later.
+
+**Any other integrity error is not an outage** and is never presented as one:
+`-1` API_NOT_AVAILABLE (also "the Play Integrity API is not enabled for this
+app in Play Console"), `-2`, `-4`, `-6`, `-9`, `-14` / `-15` (update the Play
+Store / Play services), `-16` CLOUD_PROJECT_NUMBER_IS_INVALID… surface as
+`SalesError.Network` with that `integrityErrorCode`, and the SDK logs them
+once at error level. A misconfigured app fails loudly; it does not open up.
 
 A device that fails Play Integrity (rooted, uncertified, a modified app)
-is still refused — `SalesError.Http` 401 `invalid_attestation` (first
-launch) or `invalid_assertion` — and gets no SalesCentral identity: keep the
-app usable without one (no SalesCentral products, credits or purchases) and
-tell the user this device can't make purchases. When instead Play itself
-needs fixing, `integrityErrorCode` says so (`-14` / `-15` update the Play
-Store / Play services, `-9` CANNOT_BIND_TO_SERVICE) and the call goes
-through once it is fixed.
+is refused — `SalesError.Http` 401 `invalid_attestation` (first launch) or
+`invalid_assertion` — and gets no SalesCentral identity, except a flagged,
+uncredited provisional one during an outage the server itself observes:
+keep the app usable without one (no SalesCentral products, credits or
+purchases) and tell the user this device can't make purchases.
 
 Design details: `docs/superpowers/specs/2026-07-09-google-play-backend-design.md`.
 
@@ -123,7 +138,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.5.0")
+    implementation("com.github.Feghal:SalesCentral-Android:1.6.0")
 }
 ```
 
@@ -514,9 +529,10 @@ Integrity could not produce a token for an attested call: Google's
 `IntegrityErrorCode` (e.g. `-14` PLAY_STORE_VERSION_OUTDATED → ask the user
 to update the Play Store; `-8` TOO_MANY_REQUESTS), `0` when it failed without
 a code (no answer within 25 s), null for a plain transport failure. Since
-1.5.0 such a call is first offered to the server's outage policy, so you see
-this error only when the server would not admit the call without a token
-(see "Play Integrity: trust and outages"). `SalesError.Http` with code
+1.6.0, for one of Google's retryable codes, such a call is first offered to
+the server's outage policy, so you see this error only when the server would
+not admit the call without a token; any other code surfaces at once (see
+"Play Integrity: trust and outages"). `SalesError.Http` with code
 `integrity_unavailable` (HTTP 503, servers from 2026-10) means the server
 could not ask Google about this device right now: nothing is wrong with the
 user's account — retry later.
@@ -552,7 +568,7 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (242)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (255)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 

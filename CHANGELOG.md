@@ -4,7 +4,55 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
-## [1.5.0] - 2026-10-05
+## [1.6.0] - 2026-10-07
+
+Play Integrity at scale, security-reviewed: trust bound to a device key. Supersedes 1.5.0, which was never
+published. Pairs with a SalesCentral server at or after `6fa85bc` (2026-10-07). Against an older server it
+behaves exactly like 1.4.3. Source-compatible with 1.4.3:
+- four new `DeviceAttestService` members, all with defaults: `supportsDeviceKey`, `createDeviceKey`,
+  `deviceKeyPublic`, `signWithDeviceKey`;
+- the `TokenStore` pair from 1.5.0, with defaults;
+- nothing removed.
+
+### Changed
+- **Trust is bound to a key on the phone.**
+  - At registration the SDK creates an Android Keystore EC P-256 device key and binds it into the registration's
+    verdict (nonce = SHA256(challenge ‖ SHA256(SPKI))). The key never leaves the device and is not in backups.
+  - A call that rides the server's trust goes out as `x-attest-assertion: trust:<signature>`. The signature is
+    ECDSA-SHA256 by that key over clientDataHash for a fresh challenge. It costs one extra (cheap) request for the
+    challenge, and no Play Integrity token.
+  - 1.5.0's unsigned `trust` let anyone holding the session token and key id — a leaked JWT, a copied prefs file —
+    ride the trust from anywhere. Servers no longer honour it.
+- **Keys from 1.5.0 or older are replaced once** by one with a device key, at the first call that could ride the
+  trust. That costs two or three tokens, once.
+- **Only Google's retryable integrity errors are claimed as an outage:** `-3`, `-8`, `-12`, `-17`
+  (CLIENT_TRANSIENT_ERROR in the classic API), `-100`, and 0 for no answer within 25 s.
+  - Every other code (`-1`, `-2`, `-14`, `-15`, `-16`, …) surfaces as `SalesError.Network` with its
+    `integrityErrorCode`, and is logged once at error level. A misconfigured app fails loudly instead of quietly
+    starting unverified installs.
+  - Claims from a device with a device key are signed (`unavailable:<code>:<signature>`); a device with no key yet
+    sends `unavailable:<code>`.
+- **A token the server could not verify** (`503 integrity_unavailable`: Google down, the server's own limits) is
+  followed by one signed claim, which the server's outage grace may admit.
+- **The protocol needs `playIntegrity.version` ≥ 2 in the challenge.** A 1.5.0-era advertisement (no version) is
+  treated as none. A device key is created only for a server that speaks the protocol; an older server would not
+  expect it in the registration nonce.
+
+### What the server does with it (central_sales_rest 8d3034e, 6fa85bc, 9e23e69)
+- Trust and outage grace admit only calls signed by the registered device key, for a live, verified user.
+- A brand-new install becomes a provisional identity only while the server itself sees Google failing.
+- SDK ≤1.4.3 tokens are decoded on every call.
+- Trust 0 is a full kill switch.
+
+### Notes
+- A device whose Keystore cannot make keys keeps working with a token on every call, without a re-registration
+  loop.
+- The JVM tests use a software key store in place of the Android Keystore. The Keystore path itself runs only on a
+  device: smoke-test a release build (GO AI's T4).
+
+## [1.5.0] - 2026-10-05 (not published — superseded by 1.6.0)
+
+Its trust was a bearer credential (droid T3 security review). Kept here for the record.
 
 Play Integrity at scale. Needs nothing from the app; pairs with a
 SalesCentral server from 2026-10 (`central_sales_rest` 4bf5ce3) and behaves
