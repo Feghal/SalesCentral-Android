@@ -44,6 +44,81 @@ interface DeviceAttestService {
 
     /** Sign one request; returns the assertion object. */
     suspend fun generateAssertion(keyId: String, clientDataHash: ByteArray): ByteArray
+
+    /**
+     * 1.6.0: whether this service can hold a DEVICE KEY for a key id — a
+     * non-exportable signing key (Android Keystore) the server binds into the
+     * key's registration verdict, so that calls riding the server's trust can
+     * prove they come from this very device. Default: no.
+     */
+    val supportsDeviceKey: Boolean get() = false
+
+    /**
+     * 1.6.0: create [keyId]'s device key; returns its public key (X.509
+     * SubjectPublicKeyInfo DER, EC P-256), or null when it cannot (the call
+     * then goes on without one, as before 1.6.0).
+     */
+    fun createDeviceKey(keyId: String): ByteArray? = null
+
+    /** 1.6.0: the public key (SPKI DER) of [keyId]'s device key, or null when it has none. */
+    fun deviceKeyPublic(keyId: String): ByteArray? = null
+
+    /**
+     * 1.6.0: sign [data] (ECDSA with SHA-256, DER) with [keyId]'s device key.
+     * Throws [AttestKeyInvalidatedException] when the key is gone.
+     */
+    suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray =
+        throw AttestKeyInvalidatedException("no device key for $keyId")
+}
+
+/**
+ * Where device keys live: the Android Keystore in an app, a software key in
+ * the JVM tests (the Keystore provider does not exist there).
+ */
+internal interface DeviceKeys {
+    /** Create (or replace) the key under [alias]; returns its SPKI DER. Throws when the platform cannot. */
+    fun generate(alias: String): ByteArray
+    fun publicKey(alias: String): ByteArray?
+    /** ECDSA-SHA256 (DER) over [data], or null when there is no key under [alias]. */
+    fun sign(alias: String, data: ByteArray): ByteArray?
+}
+
+/**
+ * EC P-256 signing keys in the Android Keystore — generated inside it, never
+ * exportable, not carried by backups (a restored install gets a new one and
+ * registers it). TEE-backed by default; StrongBox would add tens to hundreds
+ * of milliseconds to every signed call for no gain against what this key is
+ * for (proving a call comes from the device that registered it).
+ */
+internal class AndroidKeystoreDeviceKeys : DeviceKeys {
+    private fun keyStore() = java.security.KeyStore.getInstance(PROVIDER).apply { load(null) }
+
+    override fun generate(alias: String): ByteArray {
+        val generator = java.security.KeyPairGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_EC, PROVIDER)
+        generator.initialize(
+            android.security.keystore.KeyGenParameterSpec.Builder(alias, android.security.keystore.KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(java.security.spec.ECGenParameterSpec("secp256r1"))
+                .setDigests(android.security.keystore.KeyProperties.DIGEST_SHA256)
+                .build(),
+        )
+        return generator.generateKeyPair().public.encoded
+    }
+
+    override fun publicKey(alias: String): ByteArray? =
+        runCatching { keyStore().getCertificate(alias)?.publicKey?.encoded }.getOrNull()
+
+    override fun sign(alias: String, data: ByteArray): ByteArray? {
+        val key = (keyStore().getEntry(alias, null) as? java.security.KeyStore.PrivateKeyEntry)?.privateKey ?: return null
+        return java.security.Signature.getInstance("SHA256withECDSA").run {
+            initSign(key)
+            update(data)
+            sign()
+        }
+    }
+
+    private companion object {
+        const val PROVIDER = "AndroidKeyStore"
+    }
 }
 
 /**
@@ -88,14 +163,16 @@ class UnsupportedAttestService : DeviceAttestService {
  * Google's Play Integrity API (or locally, with the app's response keys) and
  * checks the verdicts + nonce.
  *
- * Since 1.5.0 a token is minted only when the server asks for one: a 1.5
- * server trusts a verified device for a while (24 h by default), so most
- * asserted calls go out with the key alone and a typical active device needs
- * about one token a day ([SalesClient]'s trust-first calls). Classic, not
- * standard, requests on purpose: Google meters classic requests and standard
- * *preparations* against the same daily token quota, and standard tokens can
- * only be decoded on Google's servers (a second quota) — with a token a day,
- * classic plus local decryption is the cheapest
+ * Since 1.6.0 a token is minted only when the server asks for one: a 2026-10
+ * server trusts a verified device for a while (24 h by default) for calls
+ * signed by its DEVICE KEY — an Android Keystore EC P-256 key this service
+ * creates and the server binds into the key's registration verdict — so most
+ * asserted calls carry a local signature instead of a token, and a typical
+ * active device needs about one token a day ([SalesClient]'s trust-first
+ * calls). Classic, not standard, requests on purpose: Google meters classic
+ * requests and standard *preparations* against the same daily token quota,
+ * and standard tokens can only be decoded on Google's servers (a second
+ * quota) — with a token a day, classic plus local decryption is the cheapest
  * (developer.android.com/google/play/integrity/setup, "Daily quota").
  *
  * A transient Play Integrity error (`NETWORK_ERROR`, `GOOGLE_SERVER_UNAVAILABLE`,
@@ -113,6 +190,8 @@ class PlayIntegrityAttestService internal constructor(
     private val manager: IntegrityManager,
     /** Waits before each retry of a transient error; the tests pass zeros. */
     private val retryDelaysMs: LongArray = TRANSIENT_RETRY_DELAYS_MS,
+    /** The Android Keystore; the JVM tests pass a software store. */
+    private val deviceKeys: DeviceKeys = AndroidKeystoreDeviceKeys(),
 ) : DeviceAttestService {
 
     constructor(context: android.content.Context) : this(IntegrityManagerFactory.create(context.applicationContext))
@@ -121,6 +200,34 @@ class PlayIntegrityAttestService internal constructor(
     override val platform: String get() = "play_integrity"
 
     override suspend fun generateKey(): String = java.util.UUID.randomUUID().toString()
+
+    // ---- 1.6.0: the device key -------------------------------------------
+    // An EC P-256 key in the Android Keystore under an alias derived from the
+    // key id. Registered with the key's verdict; it signs the calls that ride
+    // the server's trust, which is what makes that trust worthless to anyone
+    // who copies the session off the phone.
+
+    override val supportsDeviceKey: Boolean get() = true
+
+    override fun createDeviceKey(keyId: String): ByteArray? = try {
+        deviceKeys.generate(alias(keyId))
+    } catch (e: Exception) {
+        // Some devices ship a broken Keystore. Without a device key the SDK
+        // carries a token on every call, as before 1.6.0.
+        SalesLog.warn(SalesLog.Category.SDK, "Android Keystore could not create a device key (${e.javaClass.simpleName}: ${e.message}) — a Play Integrity token on every call")
+        null
+    }
+
+    override fun deviceKeyPublic(keyId: String): ByteArray? = deviceKeys.publicKey(alias(keyId))
+
+    override suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray =
+        try {
+            deviceKeys.sign(alias(keyId), data)
+        } catch (e: Exception) {
+            null
+        } ?: throw AttestKeyInvalidatedException("the device key for $keyId is gone")
+
+    private fun alias(keyId: String) = "salescentral.integrity.$keyId"
 
     override suspend fun attestKey(keyId: String, clientDataHash: ByteArray): ByteArray =
         requestToken(clientDataHash)

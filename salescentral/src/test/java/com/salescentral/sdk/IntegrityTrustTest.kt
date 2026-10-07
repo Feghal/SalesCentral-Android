@@ -9,24 +9,38 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
 import java.util.Collections
 
 /**
- * Play Integrity at scale (1.5.0, droid T3): the server trusts a verified
- * device for a while (`central_sales_rest/utils/integrityTrust.js`), so an
- * asserted call goes out "trust first" — no challenge, no token — and only a
+ * Play Integrity at scale (1.6.0, droid T3 + fix round 1). The server trusts
+ * a verified device for a while (`central_sales_rest/utils/integrityTrust.js`),
+ * but only for calls SIGNED by that phone's device key: an Android Keystore
+ * EC P-256 key registered with a verdict (its SPKI bound into the
+ * registration nonce). A trust-first call fetches a challenge, signs
+ * clientDataHash = SHA256(challenge ‖ SHA256(body)) locally and goes out as
+ * `x-attest-assertion: trust:<signature>` — no Play Integrity token; only
  * `401 attestation_required` costs one token and one retry. When Play cannot
- * issue a token at all, the call says so (`unavailable:<code>`) and the server
- * applies its outage policy instead of the call failing on the device. All of
- * it only once the server has advertised the protocol in a challenge
- * (`playIntegrity.trustSeconds`); against an older server the SDK behaves
- * exactly like 1.4.3.
+ * issue a token for one of Google's retryable reasons, the call goes out as a
+ * claim (`unavailable:<code>[:<signature>]`) and the server's outage policy
+ * decides; any other integrity error surfaces as it is. All of it only once
+ * the server has advertised the protocol (`playIntegrity.version` ≥ 2); against
+ * an older server the SDK behaves exactly like 1.4.3.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class IntegrityTrustTest {
@@ -41,20 +55,34 @@ class IntegrityTrustTest {
         const val ASSERTION_REQUIRED = """{ "ok": false, "error": "attestation_required", "assertionRequired": true }"""
         const val INTEGRITY_UNAVAILABLE = """{ "ok": false, "error": "integrity_unavailable" }"""
         val RESTORED = TestFixtures.bundleJson().dropLast(1) + """, "restored": false, "applied": [] }"""
+
+        fun sha256(b: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(b)
+        fun challengeFor(n: Int): String = Base64.getUrlEncoder().withoutPadding().encodeToString("challenge-$n".toByteArray())
+        fun b64urlDecode(s: String): ByteArray = Base64.getUrlDecoder().decode(s)
+        fun clientDataHash(challenge: String, body: String?): ByteArray =
+            sha256(b64urlDecode(challenge) + sha256((body ?: "").toByteArray()))
     }
 
-    /** Mints "tokens" (counted) or fails as scripted. */
+    /**
+     * Mints "tokens" (counted) or fails as scripted, and holds software
+     * device keys standing in for the Android Keystore.
+     */
     private class Attest : DeviceAttestService {
         override val isSupported = true
         override val platform = "play_integrity"
         val tokens = Collections.synchronizedList(mutableListOf<String>())
+        val tokenNonceInputs = Collections.synchronizedList(mutableListOf<ByteArray>())
+        val keys = mutableMapOf<String, KeyPair>()
         var registrationError: Exception? = null
         var assertionError: Exception? = null
+        var deviceKeysWork = true
+        var nextKey = 0
 
-        override suspend fun generateKey(): String = "new-key"
+        override suspend fun generateKey(): String = "new-key-${++nextKey}"
         override suspend fun attestKey(keyId: String, clientDataHash: ByteArray): ByteArray {
             registrationError?.let { throw it }
             tokens += "register:$keyId"
+            tokenNonceInputs += clientDataHash
             return "attestation".toByteArray()
         }
         override suspend fun generateAssertion(keyId: String, clientDataHash: ByteArray): ByteArray {
@@ -62,41 +90,101 @@ class IntegrityTrustTest {
             tokens += "assert:$keyId"
             return "assertion".toByteArray()
         }
+
+        override val supportsDeviceKey: Boolean get() = true
+        override fun createDeviceKey(keyId: String): ByteArray? {
+            if (!deviceKeysWork) return null
+            val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+            keys[keyId] = pair
+            return pair.public.encoded
+        }
+        override fun deviceKeyPublic(keyId: String): ByteArray? = keys[keyId]?.public?.encoded
+        override suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray {
+            val pair = keys[keyId] ?: throw AttestKeyInvalidatedException("device key gone")
+            return Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(data); sign() }
+        }
     }
 
     /**
-     * The server side of the protocol: a call with a real assertion makes the
-     * device trusted; `trust` is admitted once it is; `unavailable:<code>` is
-     * answered by [claim].
+     * The server side of the protocol. Registrations store the device key
+     * (and check it is bound into the token's nonce); `trust:<sig>` is admitted
+     * once the device is trusted AND the signature verifies over
+     * clientDataHash with that key; `unavailable:<code>[:<sig>]` is answered by
+     * [claim]; a real assertion makes the device trusted.
      */
-    private class Server : HttpTransport {
+    private class Server(private val attest: Attest) : HttpTransport {
         val seen = Collections.synchronizedList(mutableListOf<FakeTransport.Recorded>())
-        /** `playIntegrity.trustSeconds` in challenge responses; null = a server before 1.5. */
+        /** `playIntegrity.trustSeconds` in challenge responses; null = a server before the protocol. */
         var advertise: Int? = 86_400
+        var version: Int? = 2
         var trusted = false
-        var register: Pair<Int, String> = 200 to """{ "ok": true }"""
+        var register: Pair<Int, String>? = null
+        var tokenCall: ((FakeTransport.Recorded) -> Pair<Int, String>?) = { null }
         var claim: (FakeTransport.Recorded) -> Pair<Int, String> = { 200 to answer(it) }
         var trustFails: IOException? = null
+        val registeredKeys = mutableMapOf<String, ByteArray?>()
+        val badSignatures = Collections.synchronizedList(mutableListOf<String>())
+        private var challenges = 0
 
         fun calls(token: String) = seen.filter { it.url.endsWith("/$token") }
         fun assertion(rec: FakeTransport.Recorded) = rec.headers["x-attest-assertion"]
+        fun kind(rec: FakeTransport.Recorded): String = when (val a = assertion(rec)) {
+            null -> "none"
+            else -> when {
+                a.startsWith("trust") -> "trust"
+                a.startsWith("unavailable:") -> "claim"
+                else -> "token"
+            }
+        }
+
+        private fun signedBy(rec: FakeTransport.Recorded, sigB64: String): Boolean {
+            val spki = registeredKeys[rec.headers["x-attest-key-id"]] ?: return false
+            val challenge = rec.headers["x-attest-challenge"] ?: return false
+            val key = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spki))
+            return Signature.getInstance("SHA256withECDSA").run {
+                initVerify(key); update(clientDataHash(challenge, rec.body)); verify(Base64.getDecoder().decode(sigB64))
+            }
+        }
 
         override suspend fun execute(url: String, method: String, headers: Map<String, String>, body: ByteArray?): HttpTransport.Response {
             val rec = FakeTransport.Recorded(url, method, headers, body?.decodeToString())
             seen += rec
             val (status, json) = when (url.substringAfterLast('/')) {
-                CHALLENGE -> 200 to (advertise?.let { """{ "ok": true, "challenge": "Y2hhbGxlbmdl", "playIntegrity": { "trustSeconds": $it } }""" }
-                    ?: """{ "ok": true, "challenge": "Y2hhbGxlbmdl" }""")
-                ATTEST_KEY -> register
-                else -> when (val a = headers["x-attest-assertion"]) {
-                    "trust" -> {
-                        trustFails?.let { throw it }
-                        if (trusted) 200 to answer(rec) else 401 to ASSERTION_REQUIRED
+                CHALLENGE -> {
+                    val adv = advertise?.let { s -> ", \"playIntegrity\": { \"trustSeconds\": $s" + (version?.let { ", \"version\": $it" } ?: "") + " }" } ?: ""
+                    200 to """{ "ok": true, "challenge": "${challengeFor(++challenges)}"$adv }"""
+                }
+                ATTEST_KEY -> register ?: run {
+                    val reg = JSONObject(rec.body!!)
+                    val spki = reg.optString("publicKey", "").takeIf { it.isNotEmpty() }?.let { Base64.getDecoder().decode(it) }
+                    val ch = b64urlDecode(reg.getString("challenge"))
+                    val expected = sha256(if (spki != null) ch + sha256(spki) else ch)
+                    if (!attest.tokenNonceInputs.last().contentEquals(expected)) 401 to """{ "ok": false, "error": "invalid_attestation" }"""
+                    else {
+                        registeredKeys[reg.getString("keyId")] = spki
+                        200 to """{ "ok": true }"""
                     }
-                    null -> 200 to answer(rec)
-                    else -> if (a.startsWith("unavailable:")) claim(rec) else {
-                        trusted = true
-                        200 to answer(rec)
+                }
+                else -> {
+                    val a = headers["x-attest-assertion"]
+                    when {
+                        a == null -> 200 to answer(rec)
+                        a.startsWith("trust:") -> {
+                            trustFails?.let { throw it }
+                            if (!signedBy(rec, a.removePrefix("trust:"))) {
+                                badSignatures += a
+                                401 to ASSERTION_REQUIRED
+                            } else if (trusted) 200 to answer(rec) else 401 to ASSERTION_REQUIRED
+                        }
+                        a.startsWith("unavailable:") -> {
+                            val parts = a.split(':')
+                            if (parts.size == 3 && !signedBy(rec, parts[2])) badSignatures += a
+                            claim(rec)
+                        }
+                        else -> tokenCall(rec) ?: run {
+                            trusted = true
+                            200 to answer(rec)
+                        }
                     }
                 }
             }
@@ -114,15 +202,20 @@ class IntegrityTrustTest {
 
     private class Rig(test: TestScope, val store: InMemoryTokenStore) {
         val attest = Attest()
-        val server = Server()
+        val server = Server(attest)
         val scope = CoroutineScope(StandardTestDispatcher(test.testScheduler) + SupervisorJob())
         val client = newClient()
 
         fun newClient() = SalesClient(TestFixtures.config(store), server, attestService = attest).also { it.requestScope = scope }
     }
 
+    /**
+     * [deviceKey]: the stored key holds a device key (registered with 1.6.0);
+     * false = a key from SDK ≤1.5 (UUID only).
+     */
     private fun rigTest(
         storedKey: String? = "stored-key",
+        deviceKey: Boolean = true,
         userToken: String? = "user-jwt",
         advertised: Int? = null,
         block: suspend TestScope.(Rig) -> Unit,
@@ -132,6 +225,9 @@ class IntegrityTrustTest {
             advertised?.let { writeServerIntegrityTrust(it) }
         }
         val rig = Rig(this, store)
+        storedKey?.let { k ->
+            rig.server.registeredKeys[k] = if (deviceKey) rig.attest.createDeviceKey(k) else null
+        }
         try {
             block(rig)
         } finally {
@@ -139,8 +235,10 @@ class IntegrityTrustTest {
         }
     }
 
+    private val quota = SalesError.Network("play_integrity: TOO_MANY_REQUESTS (-8): quota", integrityErrorCode = -8)
+
     // ------------------------------------------------------------------
-    // Trust first
+    // The protocol only against a server that advertises it
     // ------------------------------------------------------------------
 
     @Test
@@ -151,26 +249,62 @@ class IntegrityTrustTest {
 
         assertEquals(2, rig.attest.tokens.size)
         assertEquals(2, rig.server.calls(CHALLENGE).size)
-        assertTrue(rig.server.calls(SPEND).none { rig.server.assertion(it) == "trust" })
+        assertTrue(rig.server.calls(SPEND).all { rig.server.kind(it) == "token" })
         assertNull("nothing cached", rig.store.readServerIntegrityTrust())
     }
 
     @Test
-    fun `the advertisement in a challenge turns on trust-first calls`() = rigTest { rig ->
-        rig.client.spendCredits(1, "a") // no advertisement cached yet: a token (and the challenge carries it)
+    fun `a 1_5_0-era advertisement (no version) is not the protocol`() = rigTest { rig ->
+        rig.server.version = null
+        rig.client.spendCredits(1, "a")
+        rig.client.spendCredits(1, "b")
+
+        assertTrue(rig.server.calls(SPEND).all { rig.server.kind(it) == "token" })
+        assertNull(rig.store.readServerIntegrityTrust())
+    }
+
+    @Test
+    fun `registration binds a device key into the verdict, only for a server that advertises the protocol`() =
+        rigTest(storedKey = null, userToken = null) { rig ->
+            rig.client.ensureUser(UserContext())
+
+            val reg = JSONObject(rig.server.calls(ATTEST_KEY).single().body!!)
+            val spki = Base64.getDecoder().decode(reg.getString("publicKey"))
+            assertTrue("the SPKI the device holds", spki.contentEquals(rig.attest.deviceKeyPublic(reg.getString("keyId"))))
+            assertNotNull("the server verified the nonce binding", rig.server.registeredKeys[reg.getString("keyId")])
+        }
+
+    @Test
+    fun `against an older server registration carries no device key (its nonce would not match)`() =
+        rigTest(storedKey = null, userToken = null) { rig ->
+            rig.server.advertise = null
+            rig.client.ensureUser(UserContext())
+
+            val reg = JSONObject(rig.server.calls(ATTEST_KEY).single().body!!)
+            assertFalse(reg.has("publicKey"))
+            assertTrue("no device key made", rig.attest.keys.isEmpty())
+        }
+
+    // ------------------------------------------------------------------
+    // Trust first, signed
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `trust-first calls are signed by the device key, with no token`() = rigTest { rig ->
+        rig.client.spendCredits(1, "a") // nothing cached yet: a token, and the challenge carries the advertisement
         assertEquals(86_400, rig.store.readServerIntegrityTrust())
 
         rig.client.spendCredits(1, "b")
         rig.client.ensureUser(UserContext())
 
         assertEquals("one token, for the first call only", 1, rig.attest.tokens.size)
-        assertEquals("one challenge", 1, rig.server.calls(CHALLENGE).size)
         val trustFirst = rig.server.calls(SPEND).last()
-        assertEquals("trust", rig.server.assertion(trustFirst))
+        assertEquals("trust", rig.server.kind(trustFirst))
         assertEquals("stored-key", trustFirst.headers["x-attest-key-id"])
-        assertFalse("no challenge on a trust-first call", trustFirst.headers.containsKey("x-attest-challenge"))
+        assertNotNull("a fresh challenge per signed call", trustFirst.headers["x-attest-challenge"])
         assertEquals("user-jwt", trustFirst.headers["x-user-token"])
-        assertEquals("trust", rig.server.assertion(rig.server.calls(CREATE).single()))
+        assertEquals("trust", rig.server.kind(rig.server.calls(CREATE).single()))
+        assertTrue("every signature verified on the server", rig.server.badSignatures.isEmpty())
     }
 
     @Test
@@ -178,10 +312,9 @@ class IntegrityTrustTest {
         rig.client.spendCredits(1, "a")
 
         val spends = rig.server.calls(SPEND)
-        assertEquals(listOf("trust", "assertion"), spends.map { rig.server.assertion(it)?.let { a -> if (a == "trust") a else "assertion" } })
+        assertEquals(listOf("trust", "token"), spends.map { rig.server.kind(it) })
         assertEquals("the retry is the same request", spends[0].body, spends[1].body)
         assertEquals(1, rig.attest.tokens.size)
-        assertEquals(1, rig.server.calls(CHALLENGE).size)
     }
 
     @Test
@@ -202,29 +335,27 @@ class IntegrityTrustTest {
         rig.client.spendCredits(1, "b")
 
         assertEquals(2, rig.attest.tokens.size)
-        assertTrue(rig.server.calls(SPEND).none { rig.server.assertion(it) == "trust" })
+        assertTrue(rig.server.calls(SPEND).none { rig.server.kind(it) == "trust" })
     }
 
     @Test
     fun `the advertisement survives a relaunch`() = rigTest { rig ->
         rig.client.spendCredits(1, "a")
-        val relaunched = rig.newClient()
 
-        relaunched.spendCredits(1, "b")
+        rig.newClient().spendCredits(1, "b")
 
-        assertEquals("trust", rig.server.assertion(rig.server.calls(SPEND).last()))
-        assertEquals(1, rig.server.calls(CHALLENGE).size)
+        assertEquals("trust", rig.server.kind(rig.server.calls(SPEND).last()))
+        assertEquals(1, rig.attest.tokens.size)
     }
 
     @Test
     fun `a server that stops advertising is followed`() = rigTest(advertised = 86_400) { rig ->
-        rig.server.advertise = null // e.g. a rolled-back server: trust → 401 attestation_required
+        rig.server.advertise = null
         rig.client.spendCredits(1, "a")
         assertNull("the challenge said nothing: forgotten", rig.store.readServerIntegrityTrust())
 
         rig.client.spendCredits(1, "b")
-        assertEquals("back to one token per call, no trust attempts", "assertion", rig.server.calls(SPEND).last().let { if (rig.server.assertion(it) == "trust") "trust" else "assertion" })
-        assertEquals(1, rig.server.calls(SPEND).count { rig.server.assertion(it) == "trust" })
+        assertEquals(1, rig.server.calls(SPEND).count { rig.server.kind(it) == "trust" })
     }
 
     @Test
@@ -233,8 +364,8 @@ class IntegrityTrustTest {
         rig.client.ensureUser(UserContext())
         rig.client.restorePurchases(receipts = listOf("{}"))
 
-        assertTrue(rig.server.calls(CREATE).none { rig.server.assertion(it) == "trust" })
-        assertTrue(rig.server.calls(RESTORE).none { rig.server.assertion(it) == "trust" })
+        assertTrue(rig.server.calls(CREATE).none { rig.server.kind(it) == "trust" })
+        assertTrue(rig.server.calls(RESTORE).none { rig.server.kind(it) == "trust" })
         assertEquals(2, rig.attest.tokens.size)
     }
 
@@ -248,24 +379,54 @@ class IntegrityTrustTest {
         assertEquals(0, rig.attest.tokens.size)
     }
 
-    // ------------------------------------------------------------------
-    // Play cannot issue a token: the server's outage policy decides
-    // ------------------------------------------------------------------
+    @Test
+    fun `a key from SDK 1_5 or older is replaced once by one with a device key`() =
+        rigTest(deviceKey = false, advertised = 86_400) { rig ->
+            rig.client.spendCredits(1, "a")
+            rig.client.spendCredits(1, "b")
 
-    private val quota = SalesError.Network("play_integrity: TOO_MANY_REQUESTS (-8): quota", integrityErrorCode = -8)
+            assertEquals("one new key", 1, rig.server.calls(ATTEST_KEY).size)
+            val newKey = JSONObject(rig.server.calls(ATTEST_KEY).single().body!!).getString("keyId")
+            assertEquals(newKey, rig.store.readAttestKeyId())
+            assertNotNull(rig.attest.deviceKeyPublic(newKey))
+            assertEquals("then rides its trust", "trust", rig.server.kind(rig.server.calls(SPEND).last()))
+        }
 
     @Test
-    fun `a device that cannot get a token says so, with its key`() = rigTest(advertised = 86_400) { rig ->
+    fun `a device that cannot make a device key does not re-register in a loop`() =
+        rigTest(deviceKey = false, advertised = 86_400) { rig ->
+            rig.attest.deviceKeysWork = false
+            repeat(3) { rig.client.spendCredits(1, "x$it") }
+
+            assertEquals("tried once", 1, rig.server.calls(ATTEST_KEY).size)
+            assertTrue("then a token per call, as before", rig.server.calls(SPEND).all { rig.server.kind(it) == "token" })
+        }
+
+    @Test
+    fun `a lost device key is replaced`() = rigTest(advertised = 86_400) { rig ->
+        rig.attest.keys.clear() // e.g. the Keystore was wiped; the prefs survived
+        rig.client.spendCredits(1, "a")
+
+        assertEquals(1, rig.server.calls(ATTEST_KEY).size)
+        assertNotNull(rig.attest.deviceKeyPublic(rig.store.readAttestKeyId()!!))
+    }
+
+    // ------------------------------------------------------------------
+    // Play cannot issue a token: only Google's retryable reasons are an outage
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a device that cannot get a token says so, signed by its device key`() = rigTest(advertised = 86_400) { rig ->
         rig.attest.assertionError = quota
 
         val credits = rig.client.spendCredits(1, "a")
 
         assertEquals(5, credits.balance)
         val claim = rig.server.calls(SPEND).last()
-        assertEquals("unavailable:-8", rig.server.assertion(claim))
+        assertTrue(rig.server.assertion(claim)!!.startsWith("unavailable:-8:"))
         assertEquals("stored-key", claim.headers["x-attest-key-id"])
-        assertFalse(claim.headers.containsKey("x-attest-challenge"))
-        assertEquals("stored-key", rig.store.readAttestKeyId())
+        assertNotNull(claim.headers["x-attest-challenge"])
+        assertTrue(rig.server.badSignatures.isEmpty())
     }
 
     @Test
@@ -291,6 +452,28 @@ class IntegrityTrustTest {
     }
 
     @Test
+    fun `codes that are not an outage are never claimed`() = rigTest(advertised = 86_400) { rig ->
+        for (code in listOf(-1, -2, -9, -14, -15, -16, -18)) {
+            rig.attest.assertionError = SalesError.Network("play_integrity: ($code)", integrityErrorCode = code)
+            val thrown = runCatching { rig.client.spendCredits(1, "c$code") }.exceptionOrNull()
+            assertTrue("$code: $thrown", thrown is SalesError.Network && thrown.integrityErrorCode == code)
+        }
+        assertTrue("no claim sent", rig.server.calls(SPEND).none { rig.server.kind(it) == "claim" })
+    }
+
+    @Test
+    fun `every retryable code is claimed`() = rigTest(advertised = 86_400) { rig ->
+        // Classic IntegrityErrorCode numbers: CLIENT_TRANSIENT_ERROR is -17 there
+        // (-18 is the standard API's number for it).
+        for (code in listOf(-3, -8, -12, -17, -100, 0)) {
+            rig.attest.assertionError = SalesError.Network("play_integrity: ($code)", integrityErrorCode = code)
+            rig.client.spendCredits(1, "r$code")
+        }
+        val claimed = rig.server.calls(SPEND).filter { rig.server.kind(it) == "claim" }.map { rig.server.assertion(it)!!.split(':')[1].toInt() }
+        assertEquals(listOf(-3, -8, -12, -17, -100, 0), claimed)
+    }
+
+    @Test
     fun `no claim to a server that never advertised the protocol`() = rigTest { rig ->
         rig.server.advertise = null
         rig.attest.assertionError = quota
@@ -302,7 +485,7 @@ class IntegrityTrustTest {
     }
 
     @Test
-    fun `a first launch Play cannot sign bootstraps without a key`() = rigTest(storedKey = null, userToken = null) { rig ->
+    fun `a first launch Play cannot sign bootstraps without a key, unsigned`() = rigTest(storedKey = null, userToken = null) { rig ->
         rig.attest.registrationError = quota
 
         val user = rig.client.ensureUser(UserContext())
@@ -311,7 +494,6 @@ class IntegrityTrustTest {
         val bootstrap = rig.server.calls(CREATE).single()
         assertEquals("unavailable:-8", rig.server.assertion(bootstrap))
         assertFalse("no key to name", bootstrap.headers.containsKey("x-attest-key-id"))
-        assertTrue("nothing registered", rig.server.calls(ATTEST_KEY).isEmpty())
         assertNull(rig.store.readAttestKeyId())
         assertEquals("jwt-1", rig.store.read())
     }
@@ -324,6 +506,28 @@ class IntegrityTrustTest {
 
         assertEquals("unavailable:0", rig.server.assertion(rig.server.calls(CREATE).single()))
         assertNull(rig.store.readAttestKeyId())
+    }
+
+    @Test
+    fun `a token call the server could not verify is re-sent as a signed claim`() = rigTest(advertised = 86_400) { rig ->
+        rig.server.tokenCall = { 503 to INTEGRITY_UNAVAILABLE }
+
+        assertEquals(5, rig.client.spendCredits(1, "a").balance)
+
+        assertEquals(listOf("trust", "token", "claim"), rig.server.calls(SPEND).map { rig.server.kind(it) })
+        assertTrue(rig.server.assertion(rig.server.calls(SPEND).last())!!.startsWith("unavailable:0:"))
+        assertTrue(rig.server.badSignatures.isEmpty())
+    }
+
+    @Test
+    fun `a token call the server could not verify, with no grace, surfaces the 503`() = rigTest(advertised = 86_400) { rig ->
+        rig.server.tokenCall = { 503 to INTEGRITY_UNAVAILABLE }
+        rig.server.claim = { 503 to INTEGRITY_UNAVAILABLE }
+
+        val thrown = runCatching { rig.client.spendCredits(1, "a") }.exceptionOrNull()
+
+        assertEquals("integrity_unavailable", (thrown as SalesError.Http).code)
+        assertEquals(503, thrown.status)
     }
 
     @Test
@@ -343,6 +547,6 @@ class IntegrityTrustTest {
         val thrown = runCatching { rig.client.spendCredits(1, "a") }.exceptionOrNull()
 
         assertTrue("$thrown", thrown is SalesError.Network && thrown.integrityErrorCode == null)
-        assertTrue(rig.server.calls(SPEND).none { rig.server.assertion(it)?.startsWith("unavailable:") == true })
+        assertTrue(rig.server.calls(SPEND).none { rig.server.kind(it) == "claim" })
     }
 }

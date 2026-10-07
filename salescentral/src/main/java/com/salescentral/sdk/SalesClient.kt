@@ -1069,13 +1069,20 @@ class SalesClient(
 
     /**
      * What the server last advertised about Play Integrity in a challenge
-     * (1.5.0): seconds it trusts a verified device (`0` = a token on every
-     * call), or null = a server older than the protocol. Seeded from the token
-     * store so a relaunch goes trust-first at once; refreshed by every
-     * challenge — i.e. right before every token this SDK mints.
+     * (1.6.0): seconds it trusts a verified device for calls signed by that
+     * device's key (`0` = a token on every call), or null = a server that does
+     * not speak the protocol — no `playIntegrity` at all, or one older than
+     * [INTEGRITY_PROTOCOL] (1.5.0's unsigned trust, which servers no longer
+     * honour). Seeded from the token store so a relaunch goes trust-first at
+     * once; refreshed by every challenge — i.e. before every token or
+     * signature this SDK produces.
      */
     @Volatile
     private var serverIntegrityTrust: Int? = tokenStore.readServerIntegrityTrust()
+
+    /** The platform could not create a device key in this process: stop trying (no re-registration loop). */
+    @Volatile
+    private var deviceKeyUnavailable = false
 
     private suspend fun fetchAttestChallenge(): String {
         val resp = request(
@@ -1088,9 +1095,10 @@ class SalesClient(
         return resp.optString("challenge", "")
     }
 
-    /** `playIntegrity: { trustSeconds }` — absent means the server does not speak the 1.5.0 protocol. */
+    /** `playIntegrity: { trustSeconds, version }` — the protocol only from [INTEGRITY_PROTOCOL] on. */
     private fun absorbIntegrityAdvertisement(resp: JSONObject) {
-        val seconds = resp.optJSONObject("playIntegrity")?.optInt("trustSeconds", 0)?.coerceAtLeast(0)
+        val ad = resp.optJSONObject("playIntegrity")
+        val seconds = if (ad != null && ad.optInt("version", 1) >= INTEGRITY_PROTOCOL) ad.optInt("trustSeconds", 0).coerceAtLeast(0) else null
         if (seconds != serverIntegrityTrust) {
             serverIntegrityTrust = seconds
             tokenStore.writeServerIntegrityTrust(seconds)
@@ -1130,14 +1138,23 @@ class SalesClient(
 
     /**
      * Generate a hardware key, have the platform attest it, register it
-     * with the server, and persist the keyId.
+     * with the server, and persist the keyId. Since 1.6.0, for a server that
+     * speaks the protocol, also a DEVICE KEY (Android Keystore) bound into the
+     * registration's verdict: nonce = SHA256(challenge ‖ SHA256(SPKI)). An
+     * older server would not expect the key in the nonce and refuse the
+     * registration, so it gets none.
      */
     private suspend fun performFirstAttest(): String {
         val keyId = attestService.generateKey()
         val challenge = fetchAttestChallenge()
         val challengeData = Base64Url.decode(challenge)
             ?: throw SalesError.InvalidState("server challenge was not base64url")
-        val attestation = attestService.attestKey(keyId, sha256(challengeData))
+        val deviceKey = if (serverIntegrityTrust != null && attestService.supportsDeviceKey && !deviceKeyUnavailable) {
+            attestService.createDeviceKey(keyId).also { if (it == null) deviceKeyUnavailable = true }
+        } else {
+            null
+        }
+        val attestation = attestService.attestKey(keyId, sha256(if (deviceKey != null) challengeData + sha256(deviceKey) else challengeData))
         request(
             SalesConfig.Endpoint.ATTEST_KEY,
             method = "POST",
@@ -1148,25 +1165,26 @@ class SalesClient(
                 // Tells the server which verifier to use (Play Integrity vs
                 // the Apple default).
                 attestService.platform?.let { put("platform", it) }
+                deviceKey?.let { put("publicKey", Base64Url.encodeStandard(it)) }
             },
             attachUserToken = false,
         )
         tokenStore.writeAttestKeyId(keyId)
-        SalesLog.info(SalesLog.Category.HTTP, "device attest key registered")
+        SalesLog.info(SalesLog.Category.HTTP, "device attest key registered" + if (deviceKey != null) " (with a device key)" else "")
         return keyId
     }
 
     /**
      * What an asserted call proves itself with when it cannot ride the
-     * device's trust (1.5.0): a fresh [Assertion], or — when Play could not
-     * issue a token on this device (an integrity error code) or the server
-     * could not verify the registration (`503 integrity_unavailable`), and
-     * the server speaks the protocol — an [Unavailable] claim that lets the
-     * server apply its outage policy (`central_sales_rest/utils/integrityTrust.js`).
+     * device's trust: a fresh [Assertion], or — when Play could not issue a
+     * token for one of Google's retryable reasons, or the server could not
+     * verify the registration (`503 integrity_unavailable`), and the server
+     * speaks the protocol — [Unavailable]: the call becomes a claim and the
+     * server's outage policy decides (`central_sales_rest/utils/integrityTrust.js`).
      */
-    private sealed class Proof(val headers: Map<String, String>) {
-        class Assertion(headers: Map<String, String>) : Proof(headers)
-        class Unavailable(headers: Map<String, String>, val cause: SalesError) : Proof(headers)
+    private sealed class Proof {
+        class Assertion(val headers: Map<String, String>) : Proof()
+        class Unavailable(val code: Int, val cause: SalesError) : Proof()
     }
 
     private suspend fun integrityProof(bodyData: ByteArray): Proof = try {
@@ -1175,34 +1193,45 @@ class SalesClient(
         val code = unavailableCode(e)
         // Only to a server that advertised the protocol in the challenge this
         // attempt just fetched: an older one would refuse the claim anyway.
-        if (code == null || serverIntegrityTrust == null) throw e
-        // The key that survived: none when registering it is what failed.
-        val keyId = tokenStore.readAttestKeyId()
-        SalesLog.warn(
-            SalesLog.Category.SDK,
-            "Play Integrity could not prove this call (${e.message}) — asking the server's outage policy" +
-                if (keyId == null) " without a registered key" else "",
-        )
-        Proof.Unavailable(
-            buildMap {
-                keyId?.let { put("x-attest-key-id", it) }
-                put("x-attest-assertion", "unavailable:$code")
-            },
-            e,
-        )
+        if (code == null || serverIntegrityTrust == null) {
+            reportUnusableIntegrity(e)
+            throw e
+        }
+        Proof.Unavailable(code, e)
     }
 
     /**
      * The code an `unavailable:<code>` claim carries for [e], or null when
-     * [e] is not "Google could not answer": Play's own IntegrityErrorCode (0
-     * for a request Play never answered), or 0 when the server could not ask
-     * Google about the registration. A server that cannot be reached, or a
-     * failed verdict, is no outage of Google's.
+     * [e] is not "Google could not answer": one of Google's retryable
+     * IntegrityErrorCodes ([RETRYABLE_INTEGRITY_CODES], 0 for a request Play
+     * never answered), or 0 when the server could not ask Google about the
+     * registration. Anything else — an outdated Play Store, the API not
+     * enabled, an invalid project number, a failed verdict, a server that
+     * cannot be reached — is no outage, and surfaces as it is.
      */
     private fun unavailableCode(e: SalesError): Int? = when {
-        e is SalesError.Network && e.integrityErrorCode != null -> e.integrityErrorCode
+        e is SalesError.Network && e.integrityErrorCode != null -> e.integrityErrorCode.takeIf { it in RETRYABLE_INTEGRITY_CODES }
         e is SalesError.Http && e.status == 503 && e.errorCode == "integrity_unavailable" -> 0
         else -> null
+    }
+
+    private val reportedIntegrityCodes = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+
+    /**
+     * A Play Integrity error that no retry fixes: say it loudly, once per code
+     * per process — a misconfigured app (the API not enabled, a bad project
+     * number) must not look like a flaky network. The call itself fails with
+     * the error, `integrityErrorCode` set.
+     */
+    private fun reportUnusableIntegrity(e: SalesError) {
+        val code = (e as? SalesError.Network)?.integrityErrorCode ?: return
+        if (code in RETRYABLE_INTEGRITY_CODES || !reportedIntegrityCodes.add(code)) return
+        SalesLog.error(
+            SalesLog.Category.SDK,
+            "Play Integrity cannot attest on this device or app: ${PlayIntegrityAttestService.codeName(code)} ($code). " +
+                "Not an outage, not retried as one — fix the device (update the Play Store / Play services) or the app's " +
+                "Play Console setup (Play Integrity API, Cloud project). See developer.android.com/google/play/integrity/error-codes",
+        )
     }
 
     /**
@@ -1246,6 +1275,34 @@ class SalesClient(
         )
     }
 
+    /**
+     * Headers of a call signed by [keyId]'s device key — `<signal>:<signature>`
+     * over clientDataHash for a fresh challenge (no Google call) — or null when
+     * the device key is gone (the stored key is then dropped, and the next
+     * proof registers a new one).
+     */
+    private suspend fun signedHeaders(keyId: String, bodyData: ByteArray, signal: String): Map<String, String>? {
+        val challenge = fetchAttestChallenge()
+        val challengeData = Base64Url.decode(challenge)
+            ?: throw SalesError.InvalidState("server challenge was not base64url")
+        val signature = try {
+            attestService.signWithDeviceKey(keyId, sha256(challengeData + sha256(bodyData)))
+        } catch (e: AttestKeyInvalidatedException) {
+            SalesLog.warn(SalesLog.Category.SDK, "device key can no longer sign (${e.message}) — registering a new key")
+            if (tokenStore.readAttestKeyId() == keyId) tokenStore.clearAttestKeyId()
+            return null
+        }
+        return mapOf(
+            "x-attest-key-id" to keyId,
+            "x-attest-challenge" to challenge,
+            "x-attest-assertion" to "$signal:${Base64Url.encodeStandard(signature)}",
+        )
+    }
+
+    /** The stored key, when it has a device key to sign with. */
+    private fun signingKeyId(): String? =
+        tokenStore.readAttestKeyId()?.takeIf { attestService.deviceKeyPublic(it) != null }
+
     private fun sha256(data: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(data)
 
@@ -1253,14 +1310,20 @@ class SalesClient(
     private val assertionTurn = Mutex()
 
     /**
-     * One asserted call (1.5.0). Trust first: when the server advertised that
-     * it trusts a verified device and this call carries a user session, it
-     * goes out with the key alone (`x-attest-assertion: trust`) — no
-     * challenge, no Play Integrity token. Only `401 attestation_required`
-     * (trust missing or stale) costs a token, and the call is retried once
-     * with it. When Play cannot issue that token, the call goes out as an
-     * `unavailable:<code>` claim and the server's outage policy decides; a
-     * claim it refuses surfaces the device's own error, exactly as 1.4.3 did.
+     * One asserted call (1.6.0).
+     *
+     * Trust first: when the server advertised that it trusts a verified
+     * device, this call carries a user session, and the stored key has a
+     * device key, the call goes out signed by it (`trust:<signature>`) — no
+     * Play Integrity token. Only `401 attestation_required` (trust missing or
+     * stale) costs a token, and the call is retried once with it.
+     *
+     * When Play cannot issue that token for one of Google's retryable
+     * reasons, the call goes out as an `unavailable:<code>` claim — signed when
+     * there is a device key — and the server's outage policy decides; a claim
+     * it refuses surfaces the device's own error, as 1.4.3 did. A token the
+     * server could not verify (`503 integrity_unavailable`) is followed by one
+     * signed claim, which the server's outage grace may admit.
      */
     private suspend fun sendAsserted(
         url: String,
@@ -1269,24 +1332,53 @@ class SalesClient(
         headers: Map<String, String>,
         bodyData: ByteArray?,
     ): HttpTransport.Response {
+        val body = bodyData ?: ByteArray(0)
+        val trustSeconds = serverIntegrityTrust ?: 0
         val storedKey = tokenStore.readAttestKeyId()
+        if (storedKey != null && trustSeconds > 0 && attestService.supportsDeviceKey && !deviceKeyUnavailable &&
+            attestService.deviceKeyPublic(storedKey) == null
+        ) {
+            // A key registered before 1.6.0, or whose device key is gone:
+            // register one with a device key — one token, once — so the calls
+            // after it can ride the trust.
+            SalesLog.info(SalesLog.Category.SDK, "registering an attest key with a device key (Play Integrity trust)")
+            tokenStore.clearAttestKeyId()
+        }
         // Trust serves a session: a tokenless bootstrap and a restore resolve
         // an identity and always need a fresh verdict on the server.
-        if (storedKey != null && (serverIntegrityTrust ?: 0) > 0 && headers.containsKey("x-user-token")) {
-            val trusted = send(
-                url, method, endpoint,
-                headers + mapOf("x-attest-key-id" to storedKey, "x-attest-assertion" to "trust"),
-                bodyData,
-            )
-            if (!(trusted.status == 401 && parseApiError(trusted.body, trusted.status).error == "attestation_required")) {
-                return trusted
+        val signer = signingKeyId()
+        if (signer != null && trustSeconds > 0 && headers.containsKey("x-user-token")) {
+            val signed = signedHeaders(signer, body, "trust")
+            if (signed != null) {
+                val trusted = send(url, method, endpoint, headers + signed, bodyData)
+                if (!hasError(trusted, 401, "attestation_required")) return trusted
+                SalesLog.debug(SalesLog.Category.SDK, "device trust missing or stale for $endpoint — one Play Integrity token")
             }
-            SalesLog.debug(SalesLog.Category.SDK, "device trust missing or stale for $endpoint — one Play Integrity token")
         }
-        return when (val proof = integrityProof(bodyData ?: ByteArray(0))) {
-            is Proof.Assertion -> send(url, method, endpoint, headers + proof.headers, bodyData)
-            is Proof.Unavailable -> {
+        return when (val proof = integrityProof(body)) {
+            is Proof.Assertion -> {
                 val resp = send(url, method, endpoint, headers + proof.headers, bodyData)
+                if (hasError(resp, 503, "integrity_unavailable") && serverIntegrityTrust != null) {
+                    // The server could not verify this token (Google down, its
+                    // own limits). The device key can still prove which device
+                    // this is: the outage grace. Nothing to add without one.
+                    val claimKey = signingKeyId()
+                    val claim = claimKey?.let { signedHeaders(it, body, "unavailable:0") }
+                    if (claim != null) {
+                        val second = send(url, method, endpoint, headers + claim, bodyData)
+                        if (!isIntegrityRefusal(second)) return second
+                    }
+                }
+                resp
+            }
+            is Proof.Unavailable -> {
+                val claimKey = signingKeyId()
+                val claim = claimKey?.let { signedHeaders(it, body, "unavailable:${proof.code}") }
+                    // No device key: nothing proves which device this is, so
+                    // the claim names no key (only the server's own view of an
+                    // outage can admit it).
+                    ?: mapOf("x-attest-assertion" to "unavailable:${proof.code}")
+                val resp = send(url, method, endpoint, headers + claim, bodyData)
                 if (isIntegrityRefusal(resp)) {
                     val err = parseApiError(resp.body, resp.status)
                     SalesLog.warn(SalesLog.Category.HTTP, "← ${resp.status} $endpoint error=${err.error} (outage claim refused)")
@@ -1297,10 +1389,34 @@ class SalesClient(
         }
     }
 
+    private fun hasError(resp: HttpTransport.Response, status: Int, code: String): Boolean =
+        resp.status == status && parseApiError(resp.body, resp.status).error == code
+
     /** The server's gate said no to an outage claim (anything else is the endpoint's own answer). */
     private fun isIntegrityRefusal(resp: HttpTransport.Response): Boolean {
         val code = if (resp.status == 401 || resp.status == 503) parseApiError(resp.body, resp.status).error else return false
         return (resp.status == 503 && code == "integrity_unavailable") || (resp.status == 401 && code in attestErrorCodes)
+    }
+
+    private companion object {
+        /** The Play Integrity protocol this SDK speaks: signed trust and claims (1.6.0). */
+        const val INTEGRITY_PROTOCOL = 2
+
+        /**
+         * Google's "retry with exponential backoff" codes
+         * (developer.android.com/google/play/integrity/error-codes) — NETWORK_ERROR,
+         * TOO_MANY_REQUESTS, GOOGLE_SERVER_UNAVAILABLE, CLIENT_TRANSIENT_ERROR,
+         * INTERNAL_ERROR — and 0, a request Play never answered: the only ones
+         * claimed as an outage. The server keeps the same list.
+         */
+        val RETRYABLE_INTEGRITY_CODES: Set<Int> = setOf(
+            com.google.android.play.core.integrity.model.IntegrityErrorCode.NETWORK_ERROR,
+            com.google.android.play.core.integrity.model.IntegrityErrorCode.TOO_MANY_REQUESTS,
+            com.google.android.play.core.integrity.model.IntegrityErrorCode.GOOGLE_SERVER_UNAVAILABLE,
+            com.google.android.play.core.integrity.model.IntegrityErrorCode.CLIENT_TRANSIENT_ERROR,
+            com.google.android.play.core.integrity.model.IntegrityErrorCode.INTERNAL_ERROR,
+            0,
+        )
     }
 
     private suspend fun send(

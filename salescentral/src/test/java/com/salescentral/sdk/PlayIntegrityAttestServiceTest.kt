@@ -180,4 +180,56 @@ class PlayIntegrityAttestServiceTest {
         assertEquals(a, java.util.UUID.fromString(a).toString())
         assertEquals("play_integrity", service.platform)
     }
+
+    // ------------------------------------------------------------------
+    // 1.6.0: the device key (Android Keystore on a phone; a software store here)
+    // ------------------------------------------------------------------
+
+    /** [DeviceKeys] over java.security, like the Keystore's EC P-256 signing keys. */
+    private class SoftwareDeviceKeys(var broken: Boolean = false) : DeviceKeys {
+        val pairs = mutableMapOf<String, java.security.KeyPair>()
+        override fun generate(alias: String): ByteArray {
+            if (broken) throw java.security.ProviderException("keystore unavailable")
+            val pair = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(java.security.spec.ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+            pairs[alias] = pair
+            return pair.public.encoded
+        }
+        override fun publicKey(alias: String): ByteArray? = pairs[alias]?.public?.encoded
+        override fun sign(alias: String, data: ByteArray): ByteArray? = pairs[alias]?.let { pair ->
+            java.security.Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(data); sign() }
+        }
+    }
+
+    @Test
+    fun `a device key signs what the server can verify with the registered public key`() = runTest {
+        val keys = SoftwareDeviceKeys()
+        val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = keys)
+        val keyId = service.generateKey()
+        assertTrue(service.supportsDeviceKey)
+        assertEquals("no device key until created", null, service.deviceKeyPublic(keyId))
+
+        val spki = service.createDeviceKey(keyId)!!
+        assertArrayEquals(spki, service.deviceKeyPublic(keyId))
+        val publicKey = java.security.KeyFactory.getInstance("EC").generatePublic(java.security.spec.X509EncodedKeySpec(spki))
+        assertEquals("EC P-256", 256, (publicKey as java.security.interfaces.ECPublicKey).params.order.bitLength())
+
+        val clientDataHash = MessageDigest.getInstance("SHA-256").digest("challenge‖body".toByteArray())
+        val signature = service.signWithDeviceKey(keyId, clientDataHash)
+        val verifies = java.security.Signature.getInstance("SHA256withECDSA").run { initVerify(publicKey); update(clientDataHash); verify(signature) }
+        assertTrue("SHA256withECDSA (DER) over clientDataHash — what the server checks", verifies)
+        assertEquals("one key per key id", 1, keys.pairs.keys.count { it.endsWith(keyId) })
+    }
+
+    @Test
+    fun `a device key that is gone invalidates the attest key`() = runTest {
+        val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = SoftwareDeviceKeys())
+        val thrown = runCatching { service.signWithDeviceKey("never-created", ByteArray(32)) }.exceptionOrNull()
+        assertTrue("$thrown", thrown is AttestKeyInvalidatedException)
+    }
+
+    @Test
+    fun `a broken Keystore means no device key, not a failure`() = runTest {
+        val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = SoftwareDeviceKeys(broken = true))
+        assertEquals(null, service.createDeviceKey(service.generateKey()))
+    }
 }
