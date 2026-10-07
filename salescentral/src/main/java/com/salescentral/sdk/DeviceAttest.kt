@@ -7,6 +7,7 @@ import com.google.android.play.core.integrity.IntegrityTokenRequest
 import com.google.android.play.core.integrity.model.IntegrityErrorCode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -56,19 +57,29 @@ interface DeviceAttestService {
     /**
      * 1.6.0: create [keyId]'s device key; returns its public key (X.509
      * SubjectPublicKeyInfo DER, EC P-256), or null when it cannot (the call
-     * then goes on without one, as before 1.6.0).
+     * then goes on without one, as before 1.6.0). `suspend` since 1.6.1: Keystore
+     * work is a blocking IPC and must not run on the caller's (possibly main)
+     * thread.
      */
-    fun createDeviceKey(keyId: String): ByteArray? = null
+    suspend fun createDeviceKey(keyId: String): ByteArray? = null
 
-    /** 1.6.0: the public key (SPKI DER) of [keyId]'s device key, or null when it has none. */
-    fun deviceKeyPublic(keyId: String): ByteArray? = null
+    /**
+     * 1.6.0: the public key (SPKI DER) of [keyId]'s device key, or null when it
+     * has none. Since 1.6.1 it THROWS when it cannot tell right now (a busy or
+     * failing Keystore): a key that cannot be read is not a lost key.
+     */
+    suspend fun deviceKeyPublic(keyId: String): ByteArray? = null
 
     /**
      * 1.6.0: sign [data] (ECDSA with SHA-256, DER) with [keyId]'s device key.
-     * Throws [AttestKeyInvalidatedException] when the key is gone.
+     * Throws [AttestKeyInvalidatedException] when the key is gone (or the
+     * platform invalidated it for good); any other exception is transient.
      */
     suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray =
         throw AttestKeyInvalidatedException("no device key for $keyId")
+
+    /** 1.6.1: delete [keyId]'s device key (a replaced or orphaned key). Nothing to delete is not an error. */
+    suspend fun deleteDeviceKey(keyId: String) {}
 }
 
 /**
@@ -78,9 +89,15 @@ interface DeviceAttestService {
 internal interface DeviceKeys {
     /** Create (or replace) the key under [alias]; returns its SPKI DER. Throws when the platform cannot. */
     fun generate(alias: String): ByteArray
+    /** The key's SPKI DER, or null when there is no key under [alias]; throws when the store cannot tell right now. */
     fun publicKey(alias: String): ByteArray?
-    /** ECDSA-SHA256 (DER) over [data], or null when there is no key under [alias]. */
+    /**
+     * ECDSA-SHA256 (DER) over [data], or null when there is no usable key under
+     * [alias] (none, or invalidated for good); throws on a transient failure.
+     */
     fun sign(alias: String, data: ByteArray): ByteArray?
+    /** Delete the key under [alias], if any. */
+    fun delete(alias: String)
 }
 
 /**
@@ -104,16 +121,41 @@ internal class AndroidKeystoreDeviceKeys : DeviceKeys {
         return generator.generateKeyPair().public.encoded
     }
 
-    override fun publicKey(alias: String): ByteArray? =
-        runCatching { keyStore().getCertificate(alias)?.publicKey?.encoded }.getOrNull()
+    // A key that is not there (containsAlias false) is gone: null. A store that
+    // fails to answer (a busy keystore daemon, an IPC error) throws — the
+    // caller keeps the key and fails the call, retryable (1.6.1: such failures
+    // used to read as a lost key and replace it, a registration each time).
+
+    override fun publicKey(alias: String): ByteArray? {
+        val store = keyStore()
+        if (!store.containsAlias(alias)) return null
+        return store.getCertificate(alias)?.publicKey?.encoded
+            ?: throw java.security.KeyStoreException("no certificate under $alias")
+    }
 
     override fun sign(alias: String, data: ByteArray): ByteArray? {
-        val key = (keyStore().getEntry(alias, null) as? java.security.KeyStore.PrivateKeyEntry)?.privateKey ?: return null
-        return java.security.Signature.getInstance("SHA256withECDSA").run {
-            initSign(key)
-            update(data)
-            sign()
+        val store = keyStore()
+        if (!store.containsAlias(alias)) return null
+        val entry = try {
+            store.getEntry(alias, null)
+        } catch (e: java.security.UnrecoverableKeyException) {
+            return null // the platform says the key cannot be recovered: gone for good
         }
+        val key = (entry as? java.security.KeyStore.PrivateKeyEntry)?.privateKey
+            ?: throw java.security.KeyStoreException("no private key under $alias")
+        return try {
+            java.security.Signature.getInstance("SHA256withECDSA").run {
+                initSign(key)
+                update(data)
+                sign()
+            }
+        } catch (e: android.security.keystore.KeyPermanentlyInvalidatedException) {
+            null
+        }
+    }
+
+    override fun delete(alias: String) {
+        keyStore().deleteEntry(alias)
     }
 
     private companion object {
@@ -131,10 +173,11 @@ internal class AndroidKeystoreDeviceKeys : DeviceKeys {
  * SDK's 130fbfa): a new key costs a fresh attestation and leaves an orphaned
  * device record on the server, and the user's session token is bound to the
  * old key, so replacing it on a transient error (offline, a quota, a busy
- * Google) only multiplied the failures. [PlayIntegrityAttestService] never
- * throws this — its key is a UUID with no hardware behind it, so nothing on
- * the device can invalidate it; the server says so instead
- * (`401 unknown_attest_key`), and the client re-registers then.
+ * Google, a busy Keystore) only multiplied the failures. [PlayIntegrityAttestService]
+ * throws this only for its DEVICE KEY (1.6.0) — gone from the Keystore, or
+ * invalidated by it for good; its key id is a UUID nothing on the device can
+ * invalidate, and the server says when it no longer knows one
+ * (`401 unknown_attest_key`), whereupon the client re-registers.
  */
 class AttestKeyInvalidatedException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
@@ -192,6 +235,8 @@ class PlayIntegrityAttestService internal constructor(
     private val retryDelaysMs: LongArray = TRANSIENT_RETRY_DELAYS_MS,
     /** The Android Keystore; the JVM tests pass a software store. */
     private val deviceKeys: DeviceKeys = AndroidKeystoreDeviceKeys(),
+    /** Where Keystore work runs (it blocks on an IPC); the tests pass a named thread. */
+    private val io: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
 ) : DeviceAttestService {
 
     constructor(context: android.content.Context) : this(IntegrityManagerFactory.create(context.applicationContext))
@@ -209,23 +254,39 @@ class PlayIntegrityAttestService internal constructor(
 
     override val supportsDeviceKey: Boolean get() = true
 
-    override fun createDeviceKey(keyId: String): ByteArray? = try {
-        deviceKeys.generate(alias(keyId))
-    } catch (e: Exception) {
-        // Some devices ship a broken Keystore. Without a device key the SDK
-        // carries a token on every call, as before 1.6.0.
-        SalesLog.warn(SalesLog.Category.SDK, "Android Keystore could not create a device key (${e.javaClass.simpleName}: ${e.message}) — a Play Integrity token on every call")
-        null
+    // Every Keystore call below is a blocking IPC (generating a key in the TEE
+    // can take hundreds of milliseconds): it runs on [io], never on the
+    // caller's thread, which may be the main thread (1.6.1).
+
+    override suspend fun createDeviceKey(keyId: String): ByteArray? = withContext(io) {
+        try {
+            deviceKeys.generate(alias(keyId))
+        } catch (e: Exception) {
+            // Some devices ship a broken Keystore. Without a device key the SDK
+            // carries a token on every call, as before 1.6.0 (and tries again in
+            // a week — SalesClient).
+            SalesLog.warn(SalesLog.Category.SDK, "Android Keystore could not create a device key (${e.javaClass.simpleName}: ${e.message}) — a Play Integrity token on every call")
+            null
+        }
     }
 
-    override fun deviceKeyPublic(keyId: String): ByteArray? = deviceKeys.publicKey(alias(keyId))
+    /** Null when there is no device key; an exception when the Keystore cannot tell right now (not a lost key). */
+    override suspend fun deviceKeyPublic(keyId: String): ByteArray? = withContext(io) { deviceKeys.publicKey(alias(keyId)) }
 
+    /** [AttestKeyInvalidatedException] when the key is gone for good; any other failure is transient and surfaces as it is. */
     override suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray =
-        try {
-            deviceKeys.sign(alias(keyId), data)
-        } catch (e: Exception) {
-            null
-        } ?: throw AttestKeyInvalidatedException("the device key for $keyId is gone")
+        withContext(io) { deviceKeys.sign(alias(keyId), data) }
+            ?: throw AttestKeyInvalidatedException("the device key for $keyId is gone")
+
+    override suspend fun deleteDeviceKey(keyId: String) {
+        withContext(io) {
+            try {
+                deviceKeys.delete(alias(keyId))
+            } catch (e: Exception) {
+                SalesLog.warn(SalesLog.Category.SDK, "Android Keystore could not delete a replaced device key (${e.javaClass.simpleName}: ${e.message})")
+            }
+        }
+    }
 
     private fun alias(keyId: String) = "salescentral.integrity.$keyId"
 

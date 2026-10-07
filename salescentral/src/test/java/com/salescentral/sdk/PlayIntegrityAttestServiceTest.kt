@@ -11,6 +11,7 @@ import com.google.android.play.core.integrity.IntegrityTokenRequest
 import com.google.android.play.core.integrity.IntegrityTokenResponse
 import com.google.android.play.core.integrity.model.IntegrityErrorCode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
@@ -185,19 +186,103 @@ class PlayIntegrityAttestServiceTest {
     // 1.6.0: the device key (Android Keystore on a phone; a software store here)
     // ------------------------------------------------------------------
 
-    /** [DeviceKeys] over java.security, like the Keystore's EC P-256 signing keys. */
+    /**
+     * [DeviceKeys] over java.security, like the Keystore's EC P-256 signing
+     * keys. Records the thread of every call (the Keystore is a blocking IPC),
+     * and fails reads or signatures on demand, as a busy Keystore does.
+     */
     private class SoftwareDeviceKeys(var broken: Boolean = false) : DeviceKeys {
-        val pairs = mutableMapOf<String, java.security.KeyPair>()
+        val pairs = java.util.Collections.synchronizedMap(mutableMapOf<String, java.security.KeyPair>())
+        val threads = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var failReads: Exception? = null
+        var failSigns: Exception? = null
+        private fun called() { threads += Thread.currentThread().name }
         override fun generate(alias: String): ByteArray {
+            called()
             if (broken) throw java.security.ProviderException("keystore unavailable")
             val pair = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(java.security.spec.ECGenParameterSpec("secp256r1")) }.generateKeyPair()
             pairs[alias] = pair
             return pair.public.encoded
         }
-        override fun publicKey(alias: String): ByteArray? = pairs[alias]?.public?.encoded
-        override fun sign(alias: String, data: ByteArray): ByteArray? = pairs[alias]?.let { pair ->
-            java.security.Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(data); sign() }
+        override fun publicKey(alias: String): ByteArray? {
+            called()
+            failReads?.let { throw it }
+            return pairs[alias]?.public?.encoded
         }
+        override fun sign(alias: String, data: ByteArray): ByteArray? {
+            called()
+            failSigns?.let { throw it }
+            return pairs[alias]?.let { pair ->
+                java.security.Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(data); sign() }
+            }
+        }
+        override fun delete(alias: String) {
+            called()
+            pairs.remove(alias)
+        }
+    }
+
+    @Test
+    fun `Keystore work runs on the IO dispatcher, never on the caller's thread`() = runTest {
+        val io = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "keystore-io") }
+        try {
+            val keys = SoftwareDeviceKeys()
+            val service = PlayIntegrityAttestService(
+                FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = keys, io = io.asCoroutineDispatcher(),
+            )
+            val keyId = service.generateKey()
+            service.createDeviceKey(keyId)
+            service.deviceKeyPublic(keyId)
+            service.signWithDeviceKey(keyId, ByteArray(32))
+            service.deleteDeviceKey(keyId)
+
+            assertEquals("generate, read, sign, delete", 4, keys.threads.size)
+            assertEquals("all of it off the caller's thread", listOf("keystore-io"), keys.threads.distinct())
+        } finally {
+            io.shutdown()
+        }
+    }
+
+    @Test
+    fun `a Keystore that cannot read right now is not a lost key`() = runTest {
+        val keys = SoftwareDeviceKeys()
+        val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = keys)
+        val keyId = service.generateKey()
+        service.createDeviceKey(keyId)
+        keys.failReads = java.security.KeyStoreException("keystore busy")
+
+        val thrown = runCatching { service.deviceKeyPublic(keyId) }.exceptionOrNull()
+
+        assertTrue("an exception, not `no key`: $thrown", thrown is java.security.KeyStoreException)
+        keys.failReads = null
+        assertEquals("a key that really is not there", null, service.deviceKeyPublic("never-created"))
+    }
+
+    @Test
+    fun `a Keystore that cannot sign right now does not invalidate the key`() = runTest {
+        val keys = SoftwareDeviceKeys()
+        val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = keys)
+        val keyId = service.generateKey()
+        service.createDeviceKey(keyId)
+        keys.failSigns = java.security.ProviderException("keystore busy")
+
+        val thrown = runCatching { service.signWithDeviceKey(keyId, ByteArray(32)) }.exceptionOrNull()
+
+        assertTrue("$thrown", thrown is java.security.ProviderException)
+    }
+
+    @Test
+    fun `a replaced device key is deleted`() = runTest {
+        val keys = SoftwareDeviceKeys()
+        val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = keys)
+        val keyId = service.generateKey()
+        service.createDeviceKey(keyId)
+
+        service.deleteDeviceKey(keyId)
+        service.deleteDeviceKey("never-created") // nothing to delete: not an error
+
+        assertEquals(null, service.deviceKeyPublic(keyId))
+        assertTrue(keys.pairs.isEmpty())
     }
 
     @Test

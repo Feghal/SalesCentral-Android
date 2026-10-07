@@ -24,23 +24,34 @@ import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import java.util.Base64
 import java.util.Collections
 
 /**
- * Play Integrity at scale (1.6.0, droid T3 + fix round 1). The server trusts
- * a verified device for a while (`central_sales_rest/utils/integrityTrust.js`),
+ * Play Integrity at scale (1.6.x, droid T3 + fix rounds 1 and 2). The server
+ * trusts a verified device for a while (`central_sales_rest/utils/integrityTrust.js`),
  * but only for calls SIGNED by that phone's device key: an Android Keystore
  * EC P-256 key registered with a verdict (its SPKI bound into the
  * registration nonce). A trust-first call fetches a challenge, signs
  * clientDataHash = SHA256(challenge ‖ SHA256(body)) locally and goes out as
  * `x-attest-assertion: trust:<signature>` — no Play Integrity token; only
- * `401 attestation_required` costs one token and one retry. When Play cannot
- * issue a token for one of Google's retryable reasons, the call goes out as a
- * claim (`unavailable:<code>[:<signature>]`) and the server's outage policy
- * decides; any other integrity error surfaces as it is. All of it only once
- * the server has advertised the protocol (`playIntegrity.version` ≥ 2); against
- * an older server the SDK behaves exactly like 1.4.3.
+ * `401 attestation_required` costs one token and one retry. Since 1.6.1 the
+ * token calls of a device with a device key are signed too
+ * (`<token>.<signature>`), and a token the server could not verify is answered
+ * on that call (no second, claim call). When Play cannot issue a token for one
+ * of Google's retryable reasons, the call goes out as a claim
+ * (`unavailable:<code>[:<signature>]`) and the server's outage policy decides;
+ * any other integrity error surfaces as it is. The Keystore: a key it cannot
+ * read or use right now is kept (the call fails, retryable), a lost one is
+ * replaced and its alias deleted, and a Keystore that cannot make keys is
+ * retried weekly, not at every launch. All of it only once the server has
+ * advertised the protocol (`playIntegrity.version` ≥ 2); against an older
+ * server the SDK behaves exactly like 1.4.3.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class IntegrityTrustTest {
@@ -73,9 +84,14 @@ class IntegrityTrustTest {
         val tokens = Collections.synchronizedList(mutableListOf<String>())
         val tokenNonceInputs = Collections.synchronizedList(mutableListOf<ByteArray>())
         val keys = mutableMapOf<String, KeyPair>()
+        val created = Collections.synchronizedList(mutableListOf<String>())
+        val deleted = Collections.synchronizedList(mutableListOf<String>())
         var registrationError: Exception? = null
         var assertionError: Exception? = null
         var deviceKeysWork = true
+        /** The Keystore cannot be read / cannot sign right now (a transient failure, not a lost key). */
+        var readFails: Exception? = null
+        var signFails: Exception? = null
         var nextKey = 0
 
         override suspend fun generateKey(): String = "new-key-${++nextKey}"
@@ -92,16 +108,25 @@ class IntegrityTrustTest {
         }
 
         override val supportsDeviceKey: Boolean get() = true
-        override fun createDeviceKey(keyId: String): ByteArray? {
+        override suspend fun createDeviceKey(keyId: String): ByteArray? {
+            created += keyId
             if (!deviceKeysWork) return null
             val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
             keys[keyId] = pair
             return pair.public.encoded
         }
-        override fun deviceKeyPublic(keyId: String): ByteArray? = keys[keyId]?.public?.encoded
+        override suspend fun deviceKeyPublic(keyId: String): ByteArray? {
+            readFails?.let { throw it }
+            return keys[keyId]?.public?.encoded
+        }
         override suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray {
+            signFails?.let { throw it }
             val pair = keys[keyId] ?: throw AttestKeyInvalidatedException("device key gone")
             return Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(data); sign() }
+        }
+        override suspend fun deleteDeviceKey(keyId: String) {
+            deleted += keyId
+            keys.remove(keyId)
         }
     }
 
@@ -110,7 +135,9 @@ class IntegrityTrustTest {
      * (and check it is bound into the token's nonce); `trust:<sig>` is admitted
      * once the device is trusted AND the signature verifies over
      * clientDataHash with that key; `unavailable:<code>[:<sig>]` is answered by
-     * [claim]; a real assertion makes the device trusted.
+     * [claim]; a real assertion makes the device trusted. A token call on a key
+     * with a device key must carry that key's signature (`<token>.<sig>`, 1.6.1):
+     * without it the key is unknown to the caller (`401 unknown_attest_key`).
      */
     private class Server(private val attest: Attest) : HttpTransport {
         val seen = Collections.synchronizedList(mutableListOf<FakeTransport.Recorded>())
@@ -133,9 +160,11 @@ class IntegrityTrustTest {
             else -> when {
                 a.startsWith("trust") -> "trust"
                 a.startsWith("unavailable:") -> "claim"
+                a.contains('.') -> "signed-token"
                 else -> "token"
             }
         }
+        fun isToken(rec: FakeTransport.Recorded) = kind(rec).endsWith("token")
 
         private fun signedBy(rec: FakeTransport.Recorded, sigB64: String): Boolean {
             val spki = registeredKeys[rec.headers["x-attest-key-id"]] ?: return false
@@ -167,8 +196,10 @@ class IntegrityTrustTest {
                 }
                 else -> {
                     val a = headers["x-attest-assertion"]
+                    val keyId = headers["x-attest-key-id"]
                     when {
                         a == null -> 200 to answer(rec)
+                        keyId != null && !registeredKeys.containsKey(keyId) -> 401 to """{ "ok": false, "error": "unknown_attest_key" }"""
                         a.startsWith("trust:") -> {
                             trustFails?.let { throw it }
                             if (!signedBy(rec, a.removePrefix("trust:"))) {
@@ -181,9 +212,22 @@ class IntegrityTrustTest {
                             if (parts.size == 3 && !signedBy(rec, parts[2])) badSignatures += a
                             claim(rec)
                         }
-                        else -> tokenCall(rec) ?: run {
-                            trusted = true
-                            200 to answer(rec)
+                        else -> {
+                            val signature = a.substringAfter('.', "").takeIf { a.contains('.') }
+                            // Only a server that speaks the protocol knows about signed tokens.
+                            val speaksProtocol = advertise != null && (version ?: 1) >= 2
+                            val keyed = speaksProtocol && registeredKeys[keyId] != null
+                            when {
+                                keyed && signature == null -> 401 to """{ "ok": false, "error": "unknown_attest_key" }"""
+                                signature != null && !signedBy(rec, signature) -> {
+                                    badSignatures += a
+                                    401 to """{ "ok": false, "error": "invalid_assertion" }"""
+                                }
+                                else -> tokenCall(rec) ?: run {
+                                    trusted = true
+                                    200 to answer(rec)
+                                }
+                            }
                         }
                     }
                 }
@@ -200,13 +244,22 @@ class IntegrityTrustTest {
         }
     }
 
+    /** Test clock: `now` is whatever the test last set it to. */
+    private class MutableClock(@Volatile var now: Instant) : Clock() {
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+        override fun withZone(zone: ZoneId): Clock = this
+        override fun instant(): Instant = now
+    }
+
     private class Rig(test: TestScope, val store: InMemoryTokenStore) {
         val attest = Attest()
         val server = Server(attest)
+        val clock = MutableClock(Instant.parse("2026-10-07T12:00:00Z"))
         val scope = CoroutineScope(StandardTestDispatcher(test.testScheduler) + SupervisorJob())
         val client = newClient()
 
-        fun newClient() = SalesClient(TestFixtures.config(store), server, attestService = attest).also { it.requestScope = scope }
+        /** A new process on the same device (a cold start): same stores, fresh in-memory state. */
+        fun newClient() = SalesClient(TestFixtures.config(store), server, attestService = attest, clock = clock).also { it.requestScope = scope }
     }
 
     /**
@@ -312,9 +365,148 @@ class IntegrityTrustTest {
         rig.client.spendCredits(1, "a")
 
         val spends = rig.server.calls(SPEND)
-        assertEquals(listOf("trust", "token"), spends.map { rig.server.kind(it) })
+        assertEquals(listOf("trust", "signed-token"), spends.map { rig.server.kind(it) })
         assertEquals("the retry is the same request", spends[0].body, spends[1].body)
         assertEquals(1, rig.attest.tokens.size)
+    }
+
+    // ------------------------------------------------------------------
+    // 1.6.1: token calls are signed too (fix round 2, R4)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a device with a device key signs its token calls`() = rigTest(advertised = 0) { rig ->
+        rig.server.advertise = 0 // trust off: every call carries a token
+        rig.client.spendCredits(1, "a")
+        rig.client.ensureUser(UserContext())
+
+        val tokenCalls = rig.server.seen.filter { rig.server.isToken(it) }
+        assertEquals(2, tokenCalls.size)
+        assertTrue("both signed: ${tokenCalls.map { rig.server.kind(it) }}", tokenCalls.all { rig.server.kind(it) == "signed-token" })
+        assertTrue("and the server verified each signature", rig.server.badSignatures.isEmpty())
+        assertEquals("one token each, nothing re-registered", 2, rig.attest.tokens.size)
+    }
+
+    @Test
+    fun `a key without a device key sends its tokens as before`() = rigTest(deviceKey = false, advertised = 0) { rig ->
+        rig.server.advertise = 0
+        rig.client.spendCredits(1, "a")
+
+        assertEquals("token", rig.server.kind(rig.server.calls(SPEND).single()))
+        assertTrue("no key to replace while the server trusts nothing", rig.server.calls(ATTEST_KEY).isEmpty())
+    }
+
+    @Test
+    fun `no signature for a server that does not speak the protocol`() = rigTest { rig ->
+        rig.server.advertise = null
+        rig.client.spendCredits(1, "a")
+
+        assertEquals("an older server reads the assertion as one base64 token", "token", rig.server.kind(rig.server.calls(SPEND).single()))
+    }
+
+    @Test
+    fun `a lost device key the SDK could not tell from a legacy key is replaced when the server says the key is unknown`() =
+        rigTest(advertised = 0) { rig ->
+            rig.server.advertise = 0 // trust off: nothing replaces the key up front
+            rig.attest.keys.clear() // the Keystore lost it; the prefs kept the key id
+
+            val credits = rig.client.spendCredits(1, "a")
+
+            assertEquals(5, credits.balance)
+            val spends = rig.server.calls(SPEND)
+            assertEquals("unsigned (it looked like a legacy key), then signed with a new key", listOf("token", "signed-token"), spends.map { rig.server.kind(it) })
+            val newKey = rig.store.readAttestKeyId()!!
+            assertTrue(newKey != "stored-key")
+            assertNotNull("registered with a device key", rig.server.registeredKeys[newKey])
+            assertTrue("the old key's alias is cleaned up", rig.attest.deleted.contains("stored-key"))
+        }
+
+    @Test
+    fun `a token the server could not verify is answered on the call itself — no second, claim call`() = rigTest(advertised = 86_400) { rig ->
+        rig.server.tokenCall = { 503 to INTEGRITY_UNAVAILABLE }
+
+        val thrown = runCatching { rig.client.spendCredits(1, "a") }.exceptionOrNull()
+
+        assertEquals("integrity_unavailable", (thrown as SalesError.Http).code)
+        assertEquals(503, thrown.status)
+        assertEquals("the server weighed the device signature on the token call (its outage grace)", listOf("trust", "signed-token"), rig.server.calls(SPEND).map { rig.server.kind(it) })
+    }
+
+    // ------------------------------------------------------------------
+    // 1.6.1: the Keystore (fix round 2, R7)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a broken Keystore is not retried at every cold start`() = rigTest(deviceKey = false, advertised = 86_400) { rig ->
+        rig.attest.deviceKeysWork = false
+        rig.client.spendCredits(1, "a")
+        assertEquals("tried once", 1, rig.server.calls(ATTEST_KEY).size)
+
+        rig.newClient().spendCredits(1, "b") // a cold start, a day later
+        rig.clock.now = rig.clock.now.plus(Duration.ofDays(1))
+        rig.newClient().spendCredits(1, "c")
+        assertEquals("not again at the next launches", 1, rig.server.calls(ATTEST_KEY).size)
+        assertTrue("a token per call meanwhile", rig.server.calls(SPEND).all { rig.server.kind(it) == "token" })
+
+        rig.clock.now = rig.clock.now.plus(Duration.ofDays(7))
+        rig.newClient().spendCredits(1, "d")
+        assertEquals("tried again after a week", 2, rig.server.calls(ATTEST_KEY).size)
+    }
+
+    @Test
+    fun `a device key the Keystore cannot read right now is neither replaced nor bypassed`() = rigTest(advertised = 86_400) { rig ->
+        rig.attest.readFails = java.security.KeyStoreException("keystore busy")
+
+        val thrown = runCatching { rig.client.spendCredits(1, "a") }.exceptionOrNull()
+
+        assertTrue("$thrown", thrown is SalesError.Network && thrown.integrityErrorCode == null)
+        assertTrue("nothing sent", rig.server.calls(SPEND).isEmpty())
+        assertTrue("no new key", rig.server.calls(ATTEST_KEY).isEmpty())
+        assertEquals("no token spent", 0, rig.attest.tokens.size)
+        assertEquals("stored-key", rig.store.readAttestKeyId())
+        assertTrue("nothing deleted", rig.attest.deleted.isEmpty())
+
+        rig.attest.readFails = null
+        rig.client.spendCredits(1, "b")
+        assertEquals("then works with the same key", "stored-key", rig.server.calls(SPEND).last().headers["x-attest-key-id"])
+    }
+
+    @Test
+    fun `a signature the Keystore cannot make right now keeps the key`() = rigTest(advertised = 86_400) { rig ->
+        rig.server.trusted = true
+        rig.attest.signFails = java.security.ProviderException("keystore busy")
+
+        val thrown = runCatching { rig.client.spendCredits(1, "a") }.exceptionOrNull()
+
+        assertTrue("$thrown", thrown is SalesError.Network && thrown.integrityErrorCode == null)
+        assertEquals("stored-key", rig.store.readAttestKeyId())
+        assertTrue(rig.server.calls(ATTEST_KEY).isEmpty())
+        assertEquals(0, rig.attest.tokens.size)
+    }
+
+    @Test
+    fun `replaced device keys are deleted from the Keystore`() = rigTest(advertised = 86_400) { rig ->
+        // The stored key's alias is gone and its replacement's registration
+        // fails after its device key was made: both aliases are deleted.
+        rig.attest.keys.remove("stored-key")
+        rig.server.register = 401 to """{ "ok": false, "error": "invalid_attestation" }"""
+        runCatching { rig.client.spendCredits(1, "a") }
+        val failed = rig.attest.created.last()
+        assertTrue("the failed registration's key: ${rig.attest.deleted}", rig.attest.deleted.contains(failed))
+        assertTrue("and the lost key's alias", rig.attest.deleted.contains("stored-key"))
+        assertNull(rig.store.readAttestKeyId())
+
+        // A key the server no longer knows is dropped, alias and all.
+        rig.server.register = null
+        rig.client.spendCredits(1, "b")
+        val current = rig.store.readAttestKeyId()!!
+        rig.server.registeredKeys.remove(current)
+        val before = rig.attest.deleted.size
+        rig.client.spendCredits(1, "c")
+        assertTrue("the unknown key's alias", rig.attest.deleted.drop(before).contains(current))
+        val replacement = rig.store.readAttestKeyId()!!
+        assertTrue(replacement != current)
+        assertNotNull("a new key, with a device key", rig.attest.deviceKeyPublic(replacement))
     }
 
     @Test
@@ -506,28 +698,6 @@ class IntegrityTrustTest {
 
         assertEquals("unavailable:0", rig.server.assertion(rig.server.calls(CREATE).single()))
         assertNull(rig.store.readAttestKeyId())
-    }
-
-    @Test
-    fun `a token call the server could not verify is re-sent as a signed claim`() = rigTest(advertised = 86_400) { rig ->
-        rig.server.tokenCall = { 503 to INTEGRITY_UNAVAILABLE }
-
-        assertEquals(5, rig.client.spendCredits(1, "a").balance)
-
-        assertEquals(listOf("trust", "token", "claim"), rig.server.calls(SPEND).map { rig.server.kind(it) })
-        assertTrue(rig.server.assertion(rig.server.calls(SPEND).last())!!.startsWith("unavailable:0:"))
-        assertTrue(rig.server.badSignatures.isEmpty())
-    }
-
-    @Test
-    fun `a token call the server could not verify, with no grace, surfaces the 503`() = rigTest(advertised = 86_400) { rig ->
-        rig.server.tokenCall = { 503 to INTEGRITY_UNAVAILABLE }
-        rig.server.claim = { 503 to INTEGRITY_UNAVAILABLE }
-
-        val thrown = runCatching { rig.client.spendCredits(1, "a") }.exceptionOrNull()
-
-        assertEquals("integrity_unavailable", (thrown as SalesError.Http).code)
-        assertEquals(503, thrown.status)
     }
 
     @Test

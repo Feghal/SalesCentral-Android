@@ -1084,6 +1084,57 @@ class SalesClient(
     @Volatile
     private var deviceKeyUnavailable = false
 
+    /**
+     * May the SDK try to create a device key now? Not after a failure in this
+     * process, nor — since 1.6.1, persisted in the token store — within
+     * [DEVICE_KEY_RETRY_MS] of a failure in an earlier one: a broken Keystore
+     * would otherwise cost a registration (about two tokens) at every launch.
+     */
+    private fun deviceKeysAllowed(): Boolean =
+        !deviceKeyUnavailable && (tokenStore.readDeviceKeyRetryAt() ?: 0L) <= clock.millis()
+
+    private fun noteDeviceKey(created: Boolean) {
+        if (created) {
+            if (tokenStore.readDeviceKeyRetryAt() != null) tokenStore.writeDeviceKeyRetryAt(null)
+        } else {
+            deviceKeyUnavailable = true
+            tokenStore.writeDeviceKeyRetryAt(clock.millis() + DEVICE_KEY_RETRY_MS)
+        }
+    }
+
+    /** What the Keystore says about a key's device key right now (1.6.1). */
+    private sealed class DeviceKeyState {
+        object Present : DeviceKeyState()
+        /** Not there: a key from SDK ≤1.5, or one the Keystore lost. */
+        object Missing : DeviceKeyState()
+        /** The Keystore could not tell (busy, an IPC failure): NOT a lost key. */
+        class Unreadable(val cause: Exception) : DeviceKeyState()
+    }
+
+    private suspend fun deviceKeyState(keyId: String): DeviceKeyState = try {
+        if (attestService.deviceKeyPublic(keyId) != null) DeviceKeyState.Present else DeviceKeyState.Missing
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        DeviceKeyState.Unreadable(e)
+    }
+
+    /** A Keystore failure that a later call may not meet: the call fails, the key stays. */
+    private fun keystoreError(e: Exception): SalesError {
+        SalesLog.warn(SalesLog.Category.SDK, "Android Keystore unavailable right now (${e.javaClass.simpleName}: ${e.message}) — keeping the device key")
+        return SalesError.Network("android_keystore: ${e.javaClass.simpleName}: ${e.message}")
+    }
+
+    /**
+     * Drop [keyId] — the server no longer knows it, or its device key is gone —
+     * and delete its device key from the Keystore with it (1.6.1: replaced keys
+     * used to stay behind as orphans).
+     */
+    private suspend fun discardAttestKey(keyId: String) {
+        if (tokenStore.readAttestKeyId() == keyId) tokenStore.clearAttestKeyId()
+        attestService.deleteDeviceKey(keyId)
+    }
+
     private suspend fun fetchAttestChallenge(): String {
         val resp = request(
             SalesConfig.Endpoint.ATTEST_CHALLENGE,
@@ -1149,26 +1200,32 @@ class SalesClient(
         val challenge = fetchAttestChallenge()
         val challengeData = Base64Url.decode(challenge)
             ?: throw SalesError.InvalidState("server challenge was not base64url")
-        val deviceKey = if (serverIntegrityTrust != null && attestService.supportsDeviceKey && !deviceKeyUnavailable) {
-            attestService.createDeviceKey(keyId).also { if (it == null) deviceKeyUnavailable = true }
+        val deviceKey = if (serverIntegrityTrust != null && attestService.supportsDeviceKey && deviceKeysAllowed()) {
+            attestService.createDeviceKey(keyId).also { noteDeviceKey(created = it != null) }
         } else {
             null
         }
-        val attestation = attestService.attestKey(keyId, sha256(if (deviceKey != null) challengeData + sha256(deviceKey) else challengeData))
-        request(
-            SalesConfig.Endpoint.ATTEST_KEY,
-            method = "POST",
-            body = JSONObject().apply {
-                put("keyId", keyId)
-                put("attestation", Base64Url.encodeStandard(attestation))
-                put("challenge", challenge)
-                // Tells the server which verifier to use (Play Integrity vs
-                // the Apple default).
-                attestService.platform?.let { put("platform", it) }
-                deviceKey?.let { put("publicKey", Base64Url.encodeStandard(it)) }
-            },
-            attachUserToken = false,
-        )
+        try {
+            val attestation = attestService.attestKey(keyId, sha256(if (deviceKey != null) challengeData + sha256(deviceKey) else challengeData))
+            request(
+                SalesConfig.Endpoint.ATTEST_KEY,
+                method = "POST",
+                body = JSONObject().apply {
+                    put("keyId", keyId)
+                    put("attestation", Base64Url.encodeStandard(attestation))
+                    put("challenge", challenge)
+                    // Tells the server which verifier to use (Play Integrity vs
+                    // the Apple default).
+                    attestService.platform?.let { put("platform", it) }
+                    deviceKey?.let { put("publicKey", Base64Url.encodeStandard(it)) }
+                },
+                attachUserToken = false,
+            )
+        } catch (e: Exception) {
+            // The key was never registered: its device key would be an orphan.
+            if (deviceKey != null) attestService.deleteDeviceKey(keyId)
+            throw e
+        }
         tokenStore.writeAttestKeyId(keyId)
         SalesLog.info(SalesLog.Category.HTTP, "device attest key registered" + if (deviceKey != null) " (with a device key)" else "")
         return keyId
@@ -1237,7 +1294,10 @@ class SalesClient(
     /**
      * Assertion headers for one asserted call with [keyId]. clientDataHash =
      * SHA256(challengeBytes ‖ SHA256(exact body bytes)) — must match the
-     * server's recipe bit-for-bit.
+     * server's recipe bit-for-bit. Since 1.6.1 a key with a device key signs
+     * its token calls too — `x-attest-assertion: <token>.<signature>` — so a
+     * token minted on another device cannot pass as this one (the server
+     * checks the signature before it spends a decode).
      */
     private suspend fun attestHeaders(keyId: String, bodyData: ByteArray): Map<String, String> {
         if (!attestService.isSupported) throw SalesError.AttestUnsupported()
@@ -1247,49 +1307,85 @@ class SalesClient(
         val clientDataHash = sha256(challengeData + sha256(bodyData))
 
         var activeKeyId = keyId
-        val assertion: ByteArray = try {
-            attestService.generateAssertion(activeKeyId, clientDataHash)
+        var signature: ByteArray?
+        var assertion: ByteArray
+        try {
+            // The signature first: it is local and cheap, and a device key that
+            // turns out to be gone then costs no token.
+            signature = tokenSignature(activeKeyId, clientDataHash)
+            assertion = attestService.generateAssertion(activeKeyId, clientDataHash)
         } catch (e: AttestKeyInvalidatedException) {
-            // The service says its stored key can no longer sign (a hardware
-            // key the platform lost). Discard it, attest a fresh key, and sign
-            // once more. The challenge above is not consumed until the asserted
+            // The stored key (or its device key) can no longer sign: the
+            // platform lost it. Discard it, attest a fresh key, and sign once
+            // more. The challenge above is not consumed until the asserted
             // request reaches the server, so it stays valid here.
             //
             // Nothing else gets here (1.4.2, the Swift SDK's 130fbfa): any
             // other failure — for Play Integrity an offline device, a quota, a
-            // busy Google, an outdated Play Store — surfaces with the key kept.
-            // A new key costs a fresh attestation, leaves an orphaned device
-            // record on the server, and the user's token is bound to the old
-            // key (403 token_key_mismatch → a re-mint), so replacing it on a
-            // transient error only multiplied the failures. The server says
-            // when it does not know a key (401 unknown_attest_key, below).
+            // busy Google, an outdated Play Store, a busy Keystore — surfaces
+            // with the key kept. A new key costs a fresh attestation, leaves an
+            // orphaned device record on the server, and the user's token is
+            // bound to the old key (403 token_key_mismatch → a re-mint), so
+            // replacing it on a transient error only multiplied the failures.
+            // The server says when it does not know a key (401
+            // unknown_attest_key, below).
             SalesLog.warn(SalesLog.Category.SDK, "stored attest key can no longer sign (${e.message}) — registering a new key")
-            tokenStore.clearAttestKeyId()
+            discardAttestKey(activeKeyId)
             activeKeyId = ensureAttestedKeyId()
-            attestService.generateAssertion(activeKeyId, clientDataHash)
+            signature = tokenSignature(activeKeyId, clientDataHash)
+            assertion = attestService.generateAssertion(activeKeyId, clientDataHash)
         }
         return mapOf(
             "x-attest-key-id" to activeKeyId,
             "x-attest-challenge" to challenge,
-            "x-attest-assertion" to Base64Url.encodeStandard(assertion),
+            "x-attest-assertion" to Base64Url.encodeStandard(assertion) + (signature?.let { "." + Base64Url.encodeStandard(it) } ?: ""),
         )
+    }
+
+    /**
+     * The device-key signature a token call of [keyId] carries (1.6.1), or
+     * null: no device key (a key from SDK ≤1.5, or one the Keystore lost — the
+     * server then names the key unknown and a new one is registered), or a
+     * server that does not speak the protocol (it would read the assertion as
+     * one base64 token). Throws [AttestKeyInvalidatedException] for a device
+     * key gone for good; a Keystore that cannot read or sign right now fails
+     * the call with the key kept.
+     */
+    private suspend fun tokenSignature(keyId: String, clientDataHash: ByteArray): ByteArray? {
+        if (serverIntegrityTrust == null || !attestService.supportsDeviceKey) return null
+        return when (val state = deviceKeyState(keyId)) {
+            is DeviceKeyState.Missing -> null
+            is DeviceKeyState.Unreadable -> throw keystoreError(state.cause)
+            is DeviceKeyState.Present -> signWithDeviceKey(keyId, clientDataHash)
+        }
+    }
+
+    /** The device key's signature; only a key gone for good is [AttestKeyInvalidatedException]. */
+    private suspend fun signWithDeviceKey(keyId: String, data: ByteArray): ByteArray = try {
+        attestService.signWithDeviceKey(keyId, data)
+    } catch (e: AttestKeyInvalidatedException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw keystoreError(e)
     }
 
     /**
      * Headers of a call signed by [keyId]'s device key — `<signal>:<signature>`
      * over clientDataHash for a fresh challenge (no Google call) — or null when
-     * the device key is gone (the stored key is then dropped, and the next
-     * proof registers a new one).
+     * the device key is gone (the stored key is then dropped, its device key
+     * deleted, and the next proof registers a new one).
      */
     private suspend fun signedHeaders(keyId: String, bodyData: ByteArray, signal: String): Map<String, String>? {
         val challenge = fetchAttestChallenge()
         val challengeData = Base64Url.decode(challenge)
             ?: throw SalesError.InvalidState("server challenge was not base64url")
         val signature = try {
-            attestService.signWithDeviceKey(keyId, sha256(challengeData + sha256(bodyData)))
+            signWithDeviceKey(keyId, sha256(challengeData + sha256(bodyData)))
         } catch (e: AttestKeyInvalidatedException) {
             SalesLog.warn(SalesLog.Category.SDK, "device key can no longer sign (${e.message}) — registering a new key")
-            if (tokenStore.readAttestKeyId() == keyId) tokenStore.clearAttestKeyId()
+            discardAttestKey(keyId)
             return null
         }
         return mapOf(
@@ -1299,9 +1395,15 @@ class SalesClient(
         )
     }
 
-    /** The stored key, when it has a device key to sign with. */
-    private fun signingKeyId(): String? =
-        tokenStore.readAttestKeyId()?.takeIf { attestService.deviceKeyPublic(it) != null }
+    /** The stored key, when it has a device key to sign with (a Keystore that cannot tell right now fails the call). */
+    private suspend fun signingKeyId(): String? {
+        val keyId = tokenStore.readAttestKeyId() ?: return null
+        return when (val state = deviceKeyState(keyId)) {
+            is DeviceKeyState.Present -> keyId
+            is DeviceKeyState.Missing -> null
+            is DeviceKeyState.Unreadable -> throw keystoreError(state.cause)
+        }
+    }
 
     private fun sha256(data: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(data)
@@ -1322,8 +1424,9 @@ class SalesClient(
      * reasons, the call goes out as an `unavailable:<code>` claim — signed when
      * there is a device key — and the server's outage policy decides; a claim
      * it refuses surfaces the device's own error, as 1.4.3 did. A token the
-     * server could not verify (`503 integrity_unavailable`) is followed by one
-     * signed claim, which the server's outage grace may admit.
+     * server could not verify (`503 integrity_unavailable`) is the answer: the
+     * token call carries the device key's signature (1.6.1), so the server has
+     * already weighed the outage grace on it (1.6.0 sent a second, claim call).
      */
     private suspend fun sendAsserted(
         url: String,
@@ -1335,18 +1438,27 @@ class SalesClient(
         val body = bodyData ?: ByteArray(0)
         val trustSeconds = serverIntegrityTrust ?: 0
         val storedKey = tokenStore.readAttestKeyId()
-        if (storedKey != null && trustSeconds > 0 && attestService.supportsDeviceKey && !deviceKeyUnavailable &&
-            attestService.deviceKeyPublic(storedKey) == null
-        ) {
+        // What the Keystore says about the stored key's device key — only for
+        // a server that speaks the protocol.
+        val keyState = if (storedKey != null && serverIntegrityTrust != null && attestService.supportsDeviceKey) {
+            deviceKeyState(storedKey)
+        } else {
+            null
+        }
+        // A Keystore that cannot tell right now: fail the call and keep the key
+        // (1.6.1). Replacing it would cost a registration and orphan the key;
+        // going on without its signature, the server would refuse the token.
+        if (keyState is DeviceKeyState.Unreadable) throw keystoreError(keyState.cause)
+        if (storedKey != null && keyState === DeviceKeyState.Missing && trustSeconds > 0 && deviceKeysAllowed()) {
             // A key registered before 1.6.0, or whose device key is gone:
             // register one with a device key — one token, once — so the calls
             // after it can ride the trust.
             SalesLog.info(SalesLog.Category.SDK, "registering an attest key with a device key (Play Integrity trust)")
-            tokenStore.clearAttestKeyId()
+            discardAttestKey(storedKey)
         }
         // Trust serves a session: a tokenless bootstrap and a restore resolve
         // an identity and always need a fresh verdict on the server.
-        val signer = signingKeyId()
+        val signer = storedKey?.takeIf { keyState === DeviceKeyState.Present }
         if (signer != null && trustSeconds > 0 && headers.containsKey("x-user-token")) {
             val signed = signedHeaders(signer, body, "trust")
             if (signed != null) {
@@ -1356,21 +1468,7 @@ class SalesClient(
             }
         }
         return when (val proof = integrityProof(body)) {
-            is Proof.Assertion -> {
-                val resp = send(url, method, endpoint, headers + proof.headers, bodyData)
-                if (hasError(resp, 503, "integrity_unavailable") && serverIntegrityTrust != null) {
-                    // The server could not verify this token (Google down, its
-                    // own limits). The device key can still prove which device
-                    // this is: the outage grace. Nothing to add without one.
-                    val claimKey = signingKeyId()
-                    val claim = claimKey?.let { signedHeaders(it, body, "unavailable:0") }
-                    if (claim != null) {
-                        val second = send(url, method, endpoint, headers + claim, bodyData)
-                        if (!isIntegrityRefusal(second)) return second
-                    }
-                }
-                resp
-            }
+            is Proof.Assertion -> send(url, method, endpoint, headers + proof.headers, bodyData)
             is Proof.Unavailable -> {
                 val claimKey = signingKeyId()
                 val claim = claimKey?.let { signedHeaders(it, body, "unavailable:${proof.code}") }
@@ -1399,8 +1497,11 @@ class SalesClient(
     }
 
     private companion object {
-        /** The Play Integrity protocol this SDK speaks: signed trust and claims (1.6.0). */
+        /** The Play Integrity protocol this SDK speaks: signed trust and claims (1.6.0), signed tokens (1.6.1). */
         const val INTEGRITY_PROTOCOL = 2
+
+        /** After the Keystore failed to make a device key, try again after this long (1.6.1): weekly, not every launch. */
+        const val DEVICE_KEY_RETRY_MS: Long = 7L * 24 * 3600 * 1000
 
         /**
          * Google's "retry with exponential backoff" codes
@@ -1502,7 +1603,10 @@ class SalesClient(
             if (resp.status == 401 && err.error == "unknown_attest_key" &&
                 endpoint in assertedEndpoints && !isAttestRetry
             ) {
-                tokenStore.clearAttestKeyId()
+                // The server does not know the key — or, since 1.6.1, knows it
+                // with a device key this install no longer holds. Drop it and its
+                // device key, register a new one, retry once.
+                tokenStore.readAttestKeyId()?.let { discardAttestKey(it) } ?: tokenStore.clearAttestKeyId()
                 return request(endpoint, method, body, attachUserToken, isAttestRetry = true)
             }
             // 403 token_key_mismatch: the user JWT is bound to a previous

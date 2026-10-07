@@ -63,6 +63,18 @@ interface TokenStore {
      */
     fun readServerIntegrityTrust(): Int? = null
     fun writeServerIntegrityTrust(seconds: Int?) {}
+
+    /**
+     * When the SDK may next try to create a Play Integrity device key (epoch
+     * milliseconds), after this device's Keystore failed to create one (SDK
+     * 1.6.1): a broken Keystore is retried weekly, not at every launch — each
+     * attempt costs a registration. `null` = no failure on record. A device
+     * property, not identity: [clear], [clearClientId] and [clearAttestKeyId]
+     * leave it alone. Default: never stored, so a custom store retries once per
+     * process.
+     */
+    fun readDeviceKeyRetryAt(): Long? = null
+    fun writeDeviceKeyRetryAt(epochMs: Long?) {}
 }
 
 /**
@@ -86,6 +98,7 @@ class SharedPrefsTokenStore(
         const val KEY_ATTEST_KEY_ID = "attest_key_id"
         const val KEY_SERVER_ANALYTICS_ONLY = "server_analytics_only"
         const val KEY_SERVER_INTEGRITY_TRUST = "server_integrity_trust_seconds"
+        const val KEY_DEVICE_KEY_RETRY_AT = "device_key_retry_at_ms"
     }
 
     override fun read(): String? = prefs.getString(KEY_TOKEN, null)
@@ -111,6 +124,14 @@ class SharedPrefsTokenStore(
             if (seconds == null) remove(KEY_SERVER_INTEGRITY_TRUST) else putInt(KEY_SERVER_INTEGRITY_TRUST, seconds)
         }.apply()
     }
+
+    override fun readDeviceKeyRetryAt(): Long? =
+        if (prefs.contains(KEY_DEVICE_KEY_RETRY_AT)) prefs.getLong(KEY_DEVICE_KEY_RETRY_AT, 0L) else null
+    override fun writeDeviceKeyRetryAt(epochMs: Long?) {
+        prefs.edit().apply {
+            if (epochMs == null) remove(KEY_DEVICE_KEY_RETRY_AT) else putLong(KEY_DEVICE_KEY_RETRY_AT, epochMs)
+        }.apply()
+    }
 }
 
 /** In-memory store — useful for unit tests. */
@@ -121,6 +142,7 @@ class InMemoryTokenStore(initial: String? = null) : TokenStore {
     private var attestKeyId: String? = null
     private var serverAnalyticsOnly: Boolean? = null
     private var serverIntegrityTrust: Int? = null
+    private var deviceKeyRetryAt: Long? = null
 
     override fun read(): String? = synchronized(lock) { token }
     override fun write(token: String) = synchronized(lock) { this.token = token }
@@ -139,4 +161,7 @@ class InMemoryTokenStore(initial: String? = null) : TokenStore {
 
     override fun readServerIntegrityTrust(): Int? = synchronized(lock) { serverIntegrityTrust }
     override fun writeServerIntegrityTrust(seconds: Int?) = synchronized(lock) { serverIntegrityTrust = seconds }
+
+    override fun readDeviceKeyRetryAt(): Long? = synchronized(lock) { deviceKeyRetryAt }
+    override fun writeDeviceKeyRetryAt(epochMs: Long?) = synchronized(lock) { deviceKeyRetryAt = epochMs }
 }
