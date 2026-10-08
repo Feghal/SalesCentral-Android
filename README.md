@@ -122,8 +122,15 @@ failing for registered devices — never on a device's word):
   verify a token (it weighed the grace on that very call). Retry later.
 
 With the response-encryption keys the server never asks Google, so it never
-sees an outage: devices keep riding their trust, and one that needs a verdict
-waits until Play can issue tokens again.
+sees an outage itself. Servers from 2026-10-08 then open the **grace alone**
+when enough devices corroborate one: at least 5 (by default) devices, each
+verified within trust + grace and signing its own claim, from at least 3
+networks, reporting the same retryable code within 15 minutes — until the
+first good verdict, at most 30 minutes at a time unless the reports keep
+coming. Devices verified within the last trust + grace (96 h by default) keep
+working; a new install, or a device verified longer ago, waits until Play can
+issue tokens again. Nothing changes in the SDK for this (1.6.x devices already
+sign their claims); the operator tunes or switches it off per app.
 
 **Any other integrity error is not an outage** and is never presented as one:
 `-1` API_NOT_AVAILABLE (also "the Play Integrity API is not enabled for this
@@ -161,7 +168,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.6.2")
+    implementation("com.github.Feghal:SalesCentral-Android:1.6.3")
 }
 ```
 
@@ -304,8 +311,10 @@ suspend fun buy(activity: Activity, product: ProductDetails) {
             is PurchaseResult.UserCancelled -> {}
             is PurchaseResult.Pending -> showPendingHint()
             is PurchaseResult.Unverified -> showError(result.reason)
-            // Rejected for good (e.g. expired): nothing granted; left
-            // unacknowledged, so Google refunds any charge within 3 days.
+            // Rejected for good (e.g. expired, or — 1.6.3, servers from
+            // 2026-10-08 — a purchase token Google does not know): nothing
+            // granted; left unacknowledged, so Google refunds any charge
+            // within 3 days.
             is PurchaseResult.NotEntitled -> showPaywall(result.reason)
         }
     } catch (e: SalesError.ReceiptUpload) {
@@ -444,6 +453,7 @@ Top-level facade (`SalesCentral.…`):
 | `store` | Shared `SalesStore` with `StateFlow`s for UI. |
 | `store.products` / `store.effects(productId)` | Registered catalog as `List<SalesProduct>` with typed `List<ProductEffect>`. |
 | `store.refreshSubscription()` | Cheap re-pull of subscription + premium. Auto-fires on app foreground. |
+| `store.subscription` | The last `CurrentSubscriptionResponse`: `subscription` (with `isInGracePeriod`, `isOnHold`, `gracePeriodExpiresAt`, … — 1.6.3), `premium`, and `pausedSubscription` (1.6.3; see "Grace, account hold and pause"). |
 | `store.restorePurchasesResult()` | Restore this device's Play purchases and get THIS call's `RestorePurchasesOutcome` (`Completed` / `Failed`) — the call for a restore button. `store.restorePurchases()` is the fire-and-forget form. |
 | `shared` | Underlying `SalesClient` for direct API calls. |
 | `registerPushToken(token)` / `unregisterPushToken()` | FCM token + notification permission status → backend. |
@@ -464,6 +474,33 @@ directly here, even with a live connection and a valid token. iOS still
 sends immediately when its queue is empty; Android always enqueues and
 returns, and only the SDK's own drain coroutine ever performs the send. See
 "Analytics outbox" below.
+
+### Grace, account hold and pause (1.6.3)
+
+A failed renewal reads `status == "billing_retry"` in Google's grace period
+AND in account hold, and a paused subscription is not the current
+`subscription` at all — so don't infer the state from `premium`; read it:
+
+```kotlin
+val current = SalesCentral.store.subscription.value
+val sub = current?.subscription
+val paused = current?.pausedSubscription
+when {
+    sub != null && sub.isInGracePeriod -> showFixPayment(until = sub.gracePeriodExpiresAt) // still has access
+    sub != null && sub.isOnHold -> showFixPayment(until = null) // no access; fixing payment restores it — never sell a second plan
+    paused != null -> showPausedUntil(paused.autoResumeAt)
+}
+```
+
+`isOnHold` is account hold (no access, Google still retrying the charge — and
+a grace whose end has passed until the server reads Google again); on Apple
+data the same flag covers billing retry after grace. The flags read the clock,
+like `premium.isPaid`. `pausedSubscription` needs a server from 2026-10-08;
+against an older one it stays null and the other fields are filled from what
+the server has always sent (`gracePeriodExpiresAt`, `billingIssueDetectedAt`,
+`isInBillingRetry`). The server re-reads Google for a subscription in grace or
+hold at most every 10 minutes, so a recovery without an RTDN shows up within
+that interval (with RTDN at once).
 
 ### Analytics outbox
 
@@ -545,7 +582,12 @@ it while the app runs (see "Unfinished purchases are retried for you"); if it
 is never applied, Google refunds it after ≈3 days — so branch on it before
 `Network` / `Http` and tell the user their payment will be applied
 automatically rather than that nothing happened. `e.cause` is the original
-error; `e.code` / `e.isClientError` read through to it.
+error; `e.code` / `e.isClientError` read through to it. Since 1.6.3 the
+server's own `retryable` flag (servers from 2026-10-08) decides what is worth
+re-uploading: a `verification_failed` for a purchase token Google does not
+know is `retryable: false` and becomes `PurchaseResult.NotEntitled` (left for
+Google to refund), not a `ReceiptUpload` retried for three days; without the
+flag (an older server) the code decides, as before.
 
 `SalesError.Network.integrityErrorCode` (public since 1.4.3) is set when Play
 Integrity could not produce a token for an attested call: Google's

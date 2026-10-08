@@ -4,6 +4,36 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.6.3] - 2026-10-08
+
+Grace, account hold and pause made explicit, and the server's word on what is worth re-uploading. Same wire
+protocol as 1.6.2; source-compatible with it (every addition is a defaulted constructor parameter or a new
+property). Against a server from before 2026-10-08 it behaves like 1.6.2, except that the grace / hold flags
+read the fields such servers already sent.
+
+### Added
+- **`SubscriptionDetail` says what state a subscription is in.** `isInGracePeriod` (the renewal failed, access
+  continues until `gracePeriodExpiresAt`), `isOnHold` (Google Play's account hold: no access, Google still
+  retrying the charge — fixing the payment method restores it, so never sell a second subscription over it;
+  on Apple data, billing retry after grace) and `isPaused`, read against the clock like `PremiumState.isPaid`,
+  plus the fields behind them the server has always sent and 1.6.2 dropped: `billingIssueDetectedAt`,
+  `gracePeriodExpiresAt`, `isInBillingRetry` — and `autoResumeAt`. Both grace and hold read `status ==
+  "billing_retry"`; apps no longer need to infer a hold from `premium` (audit B, M4).
+- **`CurrentSubscriptionResponse.pausedSubscription`**: a Google Play subscription the user paused — not the
+  current `subscription` (still null then, as before) — with its `autoResumeAt`. Servers from 2026-10-08.
+- **`AppliedReceipt.retryable`**: the server's additive per-receipt flag (servers from 2026-10-08).
+
+### Changed
+- **A receipt the server calls final is not retried.** When the server says `retryable: false` the purchase is
+  rejected for good — `PurchaseResult.NotEntitled(code)`, left unacknowledged so Google refunds it, never
+  uploaded again — whatever the code: `verification_failed` for a purchase token Google does not know (404 on
+  both purchase endpoints, or a subscription expired more than 60 days ago) used to be retried for Play's whole
+  3-day window, a Play Integrity token each time. `retryable: true` is retried whatever the code. Without the
+  flag (an older server) the code decides, as before (`expired_transaction`, `revoked_transaction`,
+  `invalid_transaction`, `invalid_receipt` final; the rest retried). The purchase ledger remembers such a
+  rejection (`terminal` in its record), so a later sweep or re-buy answers it without an upload; records from
+  1.6.2 read as before.
+
 ## [1.6.2] - 2026-10-07
 
 Play Integrity at scale, final review follow-ups. Same wire protocol and server as 1.6.1 (pairs with
