@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -144,6 +145,86 @@ class ModelsTest {
         assertEquals("expired_transaction", result.applied[1].error)
         assertEquals("u1", result.user?.id)
         assertEquals("absent: the SDK acknowledges itself", null, result.applied[0].acknowledged)
+    }
+
+    // ---- 1.6.3: grace, account hold and pause, explicit ----------------------------
+
+    private val now: Instant = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS) // the server sends milliseconds
+    private fun current(json: String) = CurrentSubscriptionResponse.fromJson(JSONObject(json))
+
+    @Test
+    fun `a subscription in its grace period says so`() {
+        val r = current(ServerFixtures.currentInGrace(now))
+        val s = r.subscription!!
+        assertEquals("billing_retry", s.status)
+        assertTrue(s.isInGracePeriod)
+        assertFalse(s.isOnHold)
+        assertFalse(s.isPaused)
+        assertEquals(true, s.isInBillingRetry)
+        assertEquals(Instant.parse(JSONObject(ServerFixtures.currentInGrace(now)).getJSONObject("subscription").getString("gracePeriodExpiresAt")), s.gracePeriodExpiresAt)
+        assertNotNull(s.billingIssueDetectedAt)
+        assertNull(r.pausedSubscription)
+        assertTrue("access continues", r.premium.isPaid)
+    }
+
+    @Test
+    fun `account hold says so - no access, the same billing_retry status`() {
+        val r = current(ServerFixtures.currentOnHold(now))
+        val s = r.subscription!!
+        assertEquals("billing_retry", s.status)
+        assertTrue(s.isOnHold)
+        assertFalse(s.isInGracePeriod)
+        assertFalse(s.isPaused)
+        assertNull(s.gracePeriodExpiresAt)
+        assertFalse(r.premium.isPaid)
+    }
+
+    @Test
+    fun `a grace end that passed reads as hold until the server reads Google again`() {
+        val s = current(ServerFixtures.currentInGrace(now, graceEnd = now.minusSeconds(60))).subscription!!
+        assertFalse(s.isInGracePeriod)
+        assertTrue(s.isOnHold)
+    }
+
+    @Test
+    fun `Apple's billing retry after grace - expired, still retrying - reads as hold`() {
+        val s = SubscriptionDetail.fromJson(
+            JSONObject(
+                """{ "id": "s", "productId": "p", "status": "expired", "isAutoRenewing": true, "environment": "Production",
+                   "billingIssueDetectedAt": "${now.minusSeconds(86_400)}", "gracePeriodExpiresAt": null, "isInBillingRetry": true }""",
+            ),
+        )
+        assertTrue(s.isOnHold)
+        assertFalse(s.isInGracePeriod)
+        val over = SubscriptionDetail.fromJson(JSONObject("""{ "id": "s", "productId": "p", "status": "expired", "isInBillingRetry": false }"""))
+        assertFalse("expired for good", over.isOnHold)
+    }
+
+    @Test
+    fun `a paused subscription rides along as pausedSubscription`() {
+        val r = current(ServerFixtures.currentPaused(now))
+        assertNull("still no `subscription`, as older SDKs saw it", r.subscription)
+        val p = r.pausedSubscription!!
+        assertTrue(p.isPaused)
+        assertFalse(p.isOnHold)
+        assertFalse(p.isInGracePeriod)
+        assertEquals("goai.sub.weekly", p.productId)
+        assertEquals(Instant.parse(JSONObject(ServerFixtures.currentPaused(now)).getJSONObject("pausedSubscription").getString("autoResumeAt")), p.autoResumeAt)
+        assertFalse(r.premium.isPaid)
+    }
+
+    @Test
+    fun `live subscriptions and older servers' answers set none of them`() {
+        for (status in listOf("active", "cancelled", "expired", "billing_retry")) {
+            val s = SubscriptionDetail.fromJson(JSONObject("""{ "id": "s", "productId": "p", "status": "$status", "isAutoRenewing": true, "environment": "Production" }"""))
+            assertNull(s.isInBillingRetry)
+            assertNull(s.gracePeriodExpiresAt)
+            assertNull(s.autoResumeAt)
+            assertFalse(status, s.isInGracePeriod)
+            assertFalse(status, s.isPaused)
+            assertEquals("an older server's billing_retry row is still a failed renewal without a grace end", status == "billing_retry", s.isOnHold)
+        }
+        assertNull(current("""{ "ok": true, "subscription": null, "premium": { "tier": "free" } }""").pausedSubscription)
     }
 
     @Test

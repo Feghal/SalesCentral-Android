@@ -304,8 +304,7 @@ class PlayBillingConnector internal constructor(
         processing.withLock {
             val now = nowMs()
             val record = ledger.get(key)
-            val terminal = record?.state == PurchaseRecord.State.GIVEN_UP &&
-                record.lastError in ReceiptVerdict.TERMINAL_ERRORS
+            val terminal = record?.isRejectedForGood == true
             val appliedBefore = record?.state == PurchaseRecord.State.APPLIED ||
                 record?.state == PurchaseRecord.State.FINISHED
             if (purchase.isAcknowledged) {
@@ -539,7 +538,7 @@ class PlayBillingConnector internal constructor(
                 ?: PurchaseRecord(productId, PurchaseRecord.State.NOT_APPLIED, firstSeenAtMs = nowMs())
             val decided = record.lastError
             when {
-                record.state == PurchaseRecord.State.GIVEN_UP && decided != null && decided in ReceiptVerdict.TERMINAL_ERRORS ->
+                record.isRejectedForGood && decided != null ->
                     Upload.Terminal(decided)
                 record.state == PurchaseRecord.State.APPLIED || record.state == PurchaseRecord.State.FINISHED -> {
                     // The server applied it already: only Play is left to tell.
@@ -739,7 +738,7 @@ class PlayBillingConnector internal constructor(
                 finishAndRecord(purchase, key, applied, acknowledgedByServer)
             }
             is Upload.AppliedEarlier -> {}
-            is Upload.Terminal -> giveUp(key, record, upload.reason)
+            is Upload.Terminal -> giveUp(key, record, upload.reason, rejectedForGood = true)
             is Upload.Retry -> {
                 val failures = record.failures + 1
                 val wait = retryDelayMs(failures, slow = upload.cause.code in OPERATOR_FIX_CODES)
@@ -791,10 +790,17 @@ class PlayBillingConnector internal constructor(
         }
     }
 
-    private fun giveUp(key: String, record: PurchaseRecord, reason: String) {
+    private fun giveUp(key: String, record: PurchaseRecord, reason: String, rejectedForGood: Boolean = false) {
         ledger.put(
             key,
-            record.copy(state = PurchaseRecord.State.GIVEN_UP, lastError = reason, retryAtMs = 0, waitsForNetwork = false),
+            record.copy(
+                state = PurchaseRecord.State.GIVEN_UP,
+                lastError = reason,
+                retryAtMs = 0,
+                waitsForNetwork = false,
+                // 1.6.3: remembered as such, whatever the code (`retryable: false`).
+                terminal = rejectedForGood,
+            ),
         )
         SalesLog.warn(
             SalesLog.Category.OBSERVER,

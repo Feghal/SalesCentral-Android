@@ -263,6 +263,28 @@ data class RetentionClaimResult(
     }
 }
 
+/**
+ * One subscription as `GET /subscriptions/current` reports it.
+ *
+ * [status] is the RENEWAL state: `active`, `cancelled` (renewal off, paid
+ * through [expiresAt]), `billing_retry` (a renewal failed and the store is
+ * retrying the charge — both Google Play's grace period AND its account hold
+ * read this way), `expired`. Since 1.6.3 the billing-retry details the server
+ * has always sent are here too, with explicit flags, so an app need not infer
+ * a hold from the premium state:
+ *  - [isInGracePeriod] — the renewal failed, access continues until
+ *    [gracePeriodExpiresAt]: ask the user to fix their payment method;
+ *  - [isOnHold] — the renewal failed and there is NO access, but the store is
+ *    still retrying: fixing the payment method restores the subscription — no
+ *    new purchase (Google Play's account hold; on Apple data, billing retry
+ *    after the grace period). Never sell a second subscription over it;
+ *  - [isPaused] — paused by the subscriber (Google Play): no access until
+ *    [autoResumeAt]. A paused subscription is not
+ *    [CurrentSubscriptionResponse.subscription] but its
+ *    [CurrentSubscriptionResponse.pausedSubscription].
+ * The flags read the clock, like [PremiumState.isPaid]. Against a server from
+ * before 2026-10 [autoResumeAt] (and so [isPaused]) is never set.
+ */
 data class SubscriptionDetail(
     val id: String,
     val productId: String,
@@ -272,8 +294,42 @@ data class SubscriptionDetail(
     val expiresAt: Instant? = null,
     val isAutoRenewing: Boolean = false,
     val environment: String = "",
+    /** 1.6.3: when the renewal failed; non-null while the store is retrying the charge. */
+    val billingIssueDetectedAt: Instant? = null,
+    /** 1.6.3: end of the grace period — access continues until then. Null outside grace (and in account hold). */
+    val gracePeriodExpiresAt: Instant? = null,
+    /** 1.6.3: the server's own "still retrying the charge" (at most 60 days after the failure); null on older servers. */
+    val isInBillingRetry: Boolean? = null,
+    /** 1.6.3: Google Play only — when a PAUSED subscription resumes. Null unless paused. */
+    val autoResumeAt: Instant? = null,
 ) {
+    /** 1.6.3: the renewal failed and access continues until [gracePeriodExpiresAt] (respects the clock). */
+    val isInGracePeriod: Boolean
+        get() = status == STATUS_BILLING_RETRY && gracePeriodExpiresAt?.isAfter(Instant.now()) == true
+
+    /**
+     * 1.6.3: the renewal failed, there is no access, and the store is still
+     * retrying the charge — Google Play's account hold (and a grace period whose
+     * end has passed until the server reads Google again), or on Apple data a
+     * billing retry after grace (`expired` while [isInBillingRetry]).
+     */
+    val isOnHold: Boolean
+        get() = !isInGracePeriod && !isPaused && when (status) {
+            STATUS_BILLING_RETRY -> true
+            STATUS_EXPIRED -> isInBillingRetry ?: billingIssueStillOpen()
+            else -> false
+        }
+
+    /** 1.6.3: paused by the subscriber (Google Play); resumes at [autoResumeAt]. */
+    val isPaused: Boolean get() = autoResumeAt != null
+
+    private fun billingIssueStillOpen(): Boolean =
+        billingIssueDetectedAt?.isAfter(Instant.now().minus(java.time.Duration.ofDays(60))) == true
+
     companion object {
+        private const val STATUS_BILLING_RETRY = "billing_retry"
+        private const val STATUS_EXPIRED = "expired"
+
         internal fun fromJson(o: JSONObject): SubscriptionDetail = SubscriptionDetail(
             id = o.optString("id", ""),
             productId = o.optString("productId", ""),
@@ -283,6 +339,10 @@ data class SubscriptionDetail(
             expiresAt = JsonUtil.optDate(o, "expiresAt"),
             isAutoRenewing = JsonUtil.optBool(o, "isAutoRenewing") ?: false,
             environment = o.optString("environment", ""),
+            billingIssueDetectedAt = JsonUtil.optDate(o, "billingIssueDetectedAt"),
+            gracePeriodExpiresAt = JsonUtil.optDate(o, "gracePeriodExpiresAt"),
+            isInBillingRetry = JsonUtil.optBool(o, "isInBillingRetry"),
+            autoResumeAt = JsonUtil.optDate(o, "autoResumeAt"),
         )
     }
 }
@@ -290,12 +350,20 @@ data class SubscriptionDetail(
 data class CurrentSubscriptionResponse(
     val subscription: SubscriptionDetail?,
     val premium: PremiumState,
+    /**
+     * 1.6.3: a Google Play subscription the user PAUSED — no access, not
+     * [subscription] (null then, as before), resuming at its
+     * [SubscriptionDetail.autoResumeAt]. Null otherwise, and on servers from
+     * before 2026-10.
+     */
+    val pausedSubscription: SubscriptionDetail? = null,
 ) {
     companion object {
         internal fun fromJson(o: JSONObject): CurrentSubscriptionResponse = CurrentSubscriptionResponse(
             subscription = o.optJSONObject("subscription")?.let { SubscriptionDetail.fromJson(it) },
             premium = o.optJSONObject("premium")?.let { PremiumState.fromJson(it) }
                 ?: throw SalesError.Decoding("CurrentSubscriptionResponse: missing 'premium'"),
+            pausedSubscription = o.optJSONObject("pausedSubscription")?.let { SubscriptionDetail.fromJson(it) },
         )
     }
 }
@@ -315,6 +383,15 @@ data class AppliedReceipt(
      * way.
      */
     val acknowledged: Boolean? = null,
+    /**
+     * 1.6.3: on a receipt the server did NOT apply (`ok: false`), whether a
+     * later upload of it could still be applied — the server's word
+     * (2026-10). `false` for a purchase that is lapsed, refunded or unusable,
+     * and for a purchase token Google does not know (`verification_failed`,
+     * which used to cover transient failures too). Null on older servers: then
+     * [error] decides ([ReceiptVerdict]).
+     */
+    val retryable: Boolean? = null,
 ) {
     companion object {
         internal fun fromJson(o: JSONObject): AppliedReceipt = AppliedReceipt(
@@ -328,6 +405,7 @@ data class AppliedReceipt(
             },
             error = JsonUtil.optString(o, "error"),
             acknowledged = JsonUtil.optBool(o, "acknowledged"),
+            retryable = JsonUtil.optBool(o, "retryable"),
         )
     }
 }

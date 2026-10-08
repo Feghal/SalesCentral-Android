@@ -31,7 +31,8 @@ internal enum class ReceiptVerdict {
 
     /**
      * Not applied yet, for a reason a later upload can fix: a Google API,
-     * permission or clock problem on the server (`verification_failed`), a
+     * permission or clock problem on the server (`verification_failed` —
+     * unless the server says `retryable: false`: Google does not know the token), a
      * product the operator has not registered yet, a Play purchase still
      * settling (`pending_transaction`), a package name the operator can
      * correct, or an identity / ownership question a later upload on the right
@@ -62,9 +63,19 @@ internal enum class ReceiptVerdict {
         /** The reason recorded when the server's answer carried no per-receipt result. */
         const val NO_RECEIPT_RESULT = "no_receipt_result"
 
+        /**
+         * Since 1.6.3 the server's own `retryable` flag decides when it sends
+         * one (servers from 2026-10): `false` for a purchase no later upload
+         * can apply — including a token Google does not know, which
+         * `verification_failed` used to share with transient failures — and
+         * `true` for one a later upload can. Without the flag (an older
+         * server) the code decides, as before.
+         */
         fun of(applied: AppliedReceipt?): ReceiptVerdict = when {
             applied == null -> RETRY
             applied.ok -> APPLIED
+            applied.retryable == false -> TERMINAL
+            applied.retryable == true -> RETRY
             applied.error in TERMINAL_ERRORS -> TERMINAL
             else -> RETRY
         }

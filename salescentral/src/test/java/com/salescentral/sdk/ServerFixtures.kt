@@ -127,9 +127,21 @@ object ServerFixtures {
 
     /**
      * A receipt the server did not apply, in the exact shape `receiptIngest.js`
-     * pushes for [code] (each branch's fields; see the line refs).
+     * pushes for [code] (each branch's fields; see the line refs). [retryable]:
+     * the additive flag servers from droid2 N3+ (2026-10) put on every failed
+     * result (`withRetryable` in `receiptIngest.js`); null = an older server.
      */
-    fun rejected(code: String, productId: String, token: String, orderId: String = "GPA.3300-0000-0000-00000"): String =
+    fun rejected(
+        code: String,
+        productId: String,
+        token: String,
+        orderId: String = "GPA.3300-0000-0000-00000",
+        retryable: Boolean? = null,
+    ): String = rejectedShape(code, productId, token, orderId).let { json ->
+        if (retryable == null) json else json.trimEnd().removeSuffix("}").trimEnd() + ", \"retryable\": $retryable }"
+    }
+
+    private fun rejectedShape(code: String, productId: String, token: String, orderId: String): String =
         when (code) {
             // :111 — not a receipt string at all.
             "invalid_receipt" -> """{ "ok": false, "error": "invalid_receipt" }"""
@@ -151,6 +163,42 @@ object ServerFixtures {
             else ->
                 """{ "ok": false, "error": "$code", "transactionId": "$orderId", "originalTransactionId": "$token", "productId": "$productId" }"""
         }
+
+    // ------------------------------------------------------------------
+    // currentSubscription answers (GET /subscriptions/current)
+    // ------------------------------------------------------------------
+
+    /**
+     * `purchaseController.js` `currentSubscription` for a Play subscription in
+     * grace, in account hold and paused (droid2 N3+): printed by running the
+     * controller with Google faked (`tests/helpers/fakeGooglePlay.js`, an RTDN
+     * per state), field for field; only the dates are re-based on [now] so the
+     * derived flags read them against the test's clock.
+     */
+    fun currentInGrace(now: java.time.Instant, graceEnd: java.time.Instant = now.plusSeconds(6 * 86_400)): String = """
+        {"ok":true,"subscription":{"id":"cf36a988-22c7-4718-a927-76c3cd43e1dd","productId":"goai.sub.weekly","status":"billing_retry",
+        "expiresAt":"${now.minusSeconds(3_600)}","isAutoRenewing":true,"isInTrial":false,"trialEndsAt":null,"environment":"Production",
+        "billingIssueDetectedAt":"$now","gracePeriodExpiresAt":"$graceEnd","isInBillingRetry":true},
+        "premium":{"tier":"pro","expiresAt":"$graceEnd","source":"subscription","isTrial":false,"trialEndsAt":null,
+        "billingIssueDetectedAt":"$now","gracePeriodExpiresAt":"$graceEnd","status":"grace"}}
+    """.trimIndent()
+
+    /** See [currentInGrace]: account hold — `billing_retry`, no grace end, no access. */
+    fun currentOnHold(now: java.time.Instant): String = """
+        {"ok":true,"subscription":{"id":"60ead18a-62ab-4d47-8295-42cb262cdc1b","productId":"goai.sub.weekly","status":"billing_retry",
+        "expiresAt":"${now.minusSeconds(3_600)}","isAutoRenewing":true,"isInTrial":false,"trialEndsAt":null,"environment":"Production",
+        "billingIssueDetectedAt":"$now","gracePeriodExpiresAt":null,"isInBillingRetry":true},
+        "premium":{"tier":"free","expiresAt":null,"source":"expired","isTrial":false,"trialEndsAt":null,
+        "billingIssueDetectedAt":"$now","gracePeriodExpiresAt":null,"status":"billing_retry"}}
+    """.trimIndent()
+
+    /** See [currentInGrace]: paused — no `subscription`, the additive `pausedSubscription`. */
+    fun currentPaused(now: java.time.Instant, resumeAt: java.time.Instant = now.plusSeconds(7 * 86_400)): String = """
+        {"ok":true,"subscription":null,"premium":{"tier":"free","expiresAt":null,"source":"expired","isTrial":false,"trialEndsAt":null,
+        "billingIssueDetectedAt":null,"gracePeriodExpiresAt":null,"status":"expired"},
+        "pausedSubscription":{"id":"eb02b97e-9d38-4c1b-82e3-72068f544d64","productId":"goai.sub.weekly","status":"expired",
+        "expiresAt":"${now.minusSeconds(60)}","autoResumeAt":"$resumeAt","isAutoRenewing":true,"environment":"Production"}}
+    """.trimIndent()
 
     /** The server's per-receipt codes that can never become applicable (Swift's `terminalReceiptErrors`). */
     val TERMINAL_CODES = listOf("expired_transaction", "revoked_transaction", "invalid_transaction", "invalid_receipt")

@@ -377,9 +377,49 @@ class PlayPurchaseRetryTest {
         assertTrue("left for Google to refund", rig.play.acknowledgeCalls().isEmpty())
     }
 
+    @Test
+    fun `a rejection the server calls final is never uploaded again (1_6_3)`() = rigTest { rig ->
+        rig.bootstrap()
+        startObserving(rig)
+        val bought = FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true)
+        rig.play.own(ProductType.SUBS, bought)
+        rig.transport.enqueue(200, ServerFixtures.applyResponse(ServerFixtures.rejected("verification_failed", weekly, "tok-1", retryable = false)))
+
+        assertEquals(PurchaseResult.NotEntitled("verification_failed"), rig.buy(weekly, bought))
+        advanceTimeBy(24 * 3_600_000L)
+        rig.connector.onForeground()
+        runCurrent()
+
+        assertEquals("not retried within Play's window", 1, rig.uploads().size)
+        assertEquals(PurchaseRecord.State.GIVEN_UP, ledgerRecord(rig, "tok-1")?.state)
+        assertEquals(true, ledgerRecord(rig, "tok-1")?.terminal)
+        assertTrue(rig.play.acknowledgeCalls().isEmpty())
+    }
+
     // ------------------------------------------------------------------
     // Process death
     // ------------------------------------------------------------------
+
+    @Test
+    fun `after a restart a rejection the server called final stays given up, and a re-buy is answered without an upload`() = runTest {
+        val first = BillingTestRig(this)
+        first.bootstrap()
+        val pack = FakePlayStore.purchase(tokens, "tok-1")
+        first.play.own(ProductType.INAPP, pack)
+        first.transport.enqueue(200, ServerFixtures.applyResponse(ServerFixtures.rejected("verification_failed", tokens, "tok-1", retryable = false)))
+        assertEquals(PurchaseResult.NotEntitled("verification_failed"), first.buy(tokens, pack))
+        first.close()
+
+        val next = BillingTestRig(this, ledger = first.ledger, play = first.play)
+        next.bootstrap()
+        next.connector.startObserving()
+        runCurrent()
+        assertEquals(0, next.uploads().size)
+        assertEquals(PurchaseResult.NotEntitled("verification_failed"), next.buy(tokens, pack))
+        assertEquals("the ledger answers: no upload, no Play Integrity token", 0, next.uploads().size)
+        assertTrue(next.play.consumeCalls().isEmpty())
+        next.close()
+    }
 
     @Test
     fun `after a restart an applied purchase is acknowledged without a second upload`() = runTest {

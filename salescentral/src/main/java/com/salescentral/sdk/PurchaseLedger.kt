@@ -33,7 +33,18 @@ internal data class PurchaseRecord(
     val lastError: String? = null,
     /** The last attempt failed on the network: retry as soon as connectivity returns. */
     val waitsForNetwork: Boolean = false,
+    /**
+     * 1.6.3: given up because the server rejected it for good ([ReceiptVerdict.TERMINAL]),
+     * whatever its code — a server from 2026-10 can call `verification_failed`
+     * final (`retryable: false`). Records from 1.6.2 and older lack it; their
+     * [lastError] code decides ([isRejectedForGood]).
+     */
+    val terminal: Boolean = false,
 ) {
+    /** Given up because the server rejected it for good (not because Play's window passed). */
+    val isRejectedForGood: Boolean
+        get() = state == State.GIVEN_UP && (terminal || lastError in ReceiptVerdict.TERMINAL_ERRORS)
+
     enum class State {
         /** The server has not applied it yet: the next attempt uploads it. */
         NOT_APPLIED,
@@ -66,6 +77,7 @@ internal data class PurchaseRecord(
         put("retryAtMs", retryAtMs)
         lastError?.let { put("lastError", it) }
         put("waitsForNetwork", waitsForNetwork)
+        if (terminal) put("terminal", true)
     }
 
     companion object {
@@ -79,6 +91,7 @@ internal data class PurchaseRecord(
                 retryAtMs = o.optLong("retryAtMs", 0),
                 lastError = JsonUtil.optString(o, "lastError"),
                 waitsForNetwork = o.optBoolean("waitsForNetwork", false),
+                terminal = o.optBoolean("terminal", false),
             )
         } catch (_: Exception) {
             null

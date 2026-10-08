@@ -232,6 +232,32 @@ class PlayBillingConnectorTest {
     }
 
     @Test
+    fun `a token Google does not know is NotEntitled and left for Google to refund (1_6_3)`() = rigTest { rig ->
+        // The server says `retryable: false` (droid2 N3+): Google answered 404 for
+        // the token. Retrying could never apply it; Google's 3-day refund is the
+        // user's protection.
+        rig.bootstrap()
+        rig.transport.enqueue(200, ServerFixtures.applyResponse(ServerFixtures.rejected("verification_failed", weekly, "tok-1", retryable = false)))
+
+        val result = rig.buy(weekly, FakePlayStore.purchase(weekly, "tok-1", autoRenewing = true))
+
+        assertEquals(PurchaseResult.NotEntitled("verification_failed"), result)
+        assertTrue("not acknowledged, so Google refunds it", rig.play.acknowledgeCalls().isEmpty())
+        assertTrue(rig.play.consumeCalls().isEmpty())
+    }
+
+    @Test
+    fun `a transient verification failure the server calls retryable still throws ReceiptUpload`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.transport.enqueue(200, ServerFixtures.applyResponse(ServerFixtures.rejected("verification_failed", tokens, "tok-1", retryable = true)))
+
+        val thrown = runCatching { rig.buy(tokens, FakePlayStore.purchase(tokens, "tok-1")) }.exceptionOrNull()
+
+        assertEquals("verification_failed", (thrown as SalesError.ReceiptUpload).code)
+        assertTrue(rig.play.consumeCalls().isEmpty())
+    }
+
+    @Test
     fun `an answer with no per-receipt result is not taken as applied`() = rigTest { rig ->
         rig.bootstrap()
         rig.transport.enqueue(200, ServerFixtures.applyResponse())
