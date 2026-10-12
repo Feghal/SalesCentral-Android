@@ -4,6 +4,15 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.7.0] - 2026-10-12
+
+Additive: promo codes. Same wire protocol for every existing call; `redeemPromoCode` needs a server with the promo-codes endpoint and the `redeemPromoCode` token in SalesCentral.json (regenerate it from the admin's SDK config card).
+
+### Added
+- **`redeemPromoCode(code)`** on `SalesClient` and `SalesStore` — redeems a promo code; every business outcome is a `PromoRedemptionResult.Rejected` with a `PromoRejectReason` (the raw reason kept for codes this SDK does not know), transport failures throw `SalesError`; on success the cached user is replaced with the server's.
+- **`isPromoCodeRedemptionAvailable`** — show a "Redeem code" entry only when true.
+- **`PromoRedemption`, `PromoPremiumGrant`, `PromoPremiumSkip`**; the optional `redeemPromoCode` config token.
+
 ## [1.6.3] - 2026-10-08
 
 Grace, account hold and pause made explicit, and the server's word on what is worth re-uploading. Same wire

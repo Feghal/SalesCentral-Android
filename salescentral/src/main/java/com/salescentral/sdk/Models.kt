@@ -263,6 +263,104 @@ data class RetentionClaimResult(
     }
 }
 
+/** 1.7.0: premium a promo code granted — [tier] until [expiresAt]; a null [expiresAt] is lifetime. */
+data class PromoPremiumGrant(val tier: String, val expiresAt: Instant?) {
+    val isLifetime: Boolean get() = expiresAt == null
+
+    companion object {
+        internal fun fromJson(o: JSONObject): PromoPremiumGrant = PromoPremiumGrant(
+            tier = JsonUtil.optString(o, "tier") ?: "pro",
+            expiresAt = JsonUtil.optDate(o, "expiresAt"),
+        )
+    }
+}
+
+/** 1.7.0: why a code's premium was not applied — the user already had it. */
+enum class PromoPremiumSkip(internal val wire: String) {
+    SUBSCRIBER("subscriber"),
+    LIFETIME("lifetime");
+
+    companion object {
+        internal fun fromWire(raw: String?): PromoPremiumSkip? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+/** 1.7.0: one redemption — what it granted and when. */
+data class PromoRedemption(
+    val id: String,
+    val code: String,
+    val campaign: String?,
+    val credits: Int,
+    val premium: PromoPremiumGrant?,
+    val premiumSkipped: PromoPremiumSkip?,
+    val redeemedAt: Instant?,
+) {
+    companion object {
+        internal fun fromJson(o: JSONObject): PromoRedemption = PromoRedemption(
+            id = JsonUtil.optString(o, "id") ?: "",
+            code = JsonUtil.optString(o, "code") ?: "",
+            campaign = JsonUtil.optString(o, "campaign"),
+            credits = JsonUtil.optInt(o, "credits") ?: 0,
+            premium = o.optJSONObject("premium")?.let { PromoPremiumGrant.fromJson(it) },
+            premiumSkipped = PromoPremiumSkip.fromWire(JsonUtil.optString(o, "premiumSkipped")),
+            redeemedAt = JsonUtil.optDate(o, "redeemedAt"),
+        )
+    }
+}
+
+/** 1.7.0: why a code was not redeemed. [UNKNOWN] is a reason this SDK does not know yet — see `rawReason`. */
+enum class PromoRejectReason(internal val wire: String) {
+    INVALID_CODE("invalid_code"),
+    NOT_STARTED("code_not_started"),
+    EXPIRED("code_expired"),
+    USED_UP("code_used_up"),
+    ALREADY_REDEEMED("already_redeemed"),
+    ALREADY_REDEEMED_BATCH("already_redeemed_batch"),
+    ALREADY_PREMIUM("already_premium"),
+    TOO_MANY_ATTEMPTS("too_many_attempts"),
+    NOT_ELIGIBLE("not_eligible"),
+    UNKNOWN("");
+
+    companion object {
+        internal fun fromWire(raw: String?): PromoRejectReason =
+            entries.firstOrNull { it != UNKNOWN && it.wire == raw } ?: UNKNOWN
+    }
+}
+
+/**
+ * 1.7.0: the answer of [SalesClient.redeemPromoCode]. Every business outcome is a value here; only
+ * transport / server failures throw ([SalesError]).
+ */
+sealed interface PromoRedemptionResult {
+    /** Redeemed: [user] is the server's fresh user (premium + credits already include the reward). */
+    data class Redeemed(val redemption: PromoRedemption, val user: SalesUser?) : PromoRedemptionResult
+
+    /** Not redeemed. [previous] is the earlier redemption for [PromoRejectReason.ALREADY_REDEEMED]. */
+    data class Rejected(
+        val reason: PromoRejectReason,
+        val rawReason: String,
+        val retryAfterSeconds: Long?,
+        val previous: PromoRedemption?,
+    ) : PromoRedemptionResult
+
+    companion object {
+        internal fun fromJson(o: JSONObject): PromoRedemptionResult =
+            if (o.optBoolean("ok", false)) {
+                val r = o.optJSONObject("redemption")
+                    ?: throw SalesError.Decoding("PromoRedemptionResult: missing 'redemption'")
+                Redeemed(PromoRedemption.fromJson(r), o.optJSONObject("user")?.let { SalesUser.fromJson(it) })
+            } else {
+                val raw = JsonUtil.optString(o, "error") ?: ""
+                Rejected(
+                    reason = PromoRejectReason.fromWire(raw),
+                    rawReason = raw,
+                    retryAfterSeconds = if (o.has("retryAfterSeconds") && !o.isNull("retryAfterSeconds")) o.optLong("retryAfterSeconds") else null,
+                    previous = o.optJSONObject("redemption")?.let { PromoRedemption.fromJson(it) },
+                )
+            }
+    }
+}
+
 /**
  * One subscription as `GET /subscriptions/current` reports it.
  *

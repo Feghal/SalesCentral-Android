@@ -50,6 +50,28 @@ class SalesConfigTest {
     }
 
     @Test
+    fun `redeemPromoCode token is optional`() {
+        assertNull("a config generated before promo codes", SalesConfig.parse(full).tokens.redeemPromoCode)
+
+        val withPromo = full.replace(
+            "\"claimReward\": \"444444444444\"",
+            "\"claimReward\": \"444444444444\",\n            \"redeemPromoCode\": \"777777777777\"",
+        )
+        val config = SalesConfig.parse(withPromo)
+        assertEquals("777777777777", config.tokens.redeemPromoCode)
+        assertEquals(
+            "https://sales-central.org/777777777777",
+            config.urlFor(SalesConfig.Endpoint.REDEEM_PROMO_CODE),
+        )
+
+        val emptyPromo = full.replace(
+            "\"claimReward\": \"444444444444\"",
+            "\"claimReward\": \"444444444444\",\n            \"redeemPromoCode\": \"\"",
+        )
+        assertNull("an empty token reads as not configured", SalesConfig.parse(emptyPromo).tokens.redeemPromoCode)
+    }
+
+    @Test
     fun `missing required keys throw with the key name`() {
         val noApiKey = full.replace("\"apiKey\": \"csk_test\",", "")
         val e1 = assertThrows(IllegalStateException::class.java) { SalesConfig.parse(noApiKey) }

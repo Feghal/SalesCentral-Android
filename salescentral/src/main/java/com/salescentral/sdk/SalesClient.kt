@@ -623,6 +623,54 @@ class SalesClient(
     }
 
     // ------------------------------------------------------------------
+    // Promo codes
+    // ------------------------------------------------------------------
+
+    /**
+     * 1.7.0: whether promo codes can be redeemed from this build — the config carries the
+     * `redeemPromoCode` token and the server does not run this platform analytics-only. Apps show
+     * their "Redeem code" entry only when this is true.
+     */
+    val isPromoCodeRedemptionAvailable: Boolean
+        get() = !config.tokens.redeemPromoCode.isNullOrEmpty() && !serverAnalyticsOnly
+
+    /**
+     * 1.7.0: redeem a promo code for the current user. Every business outcome — invalid, expired,
+     * used up, already redeemed, already premium, too many attempts, not eligible — is a
+     * [PromoRedemptionResult.Rejected]; transport and server failures throw [SalesError]. On
+     * success the cached user is replaced with the server's (premium and credits include the reward).
+     *
+     * Codes are free: never sell codes that unlock paid content (Google Play billing rules).
+     */
+    suspend fun redeemPromoCode(code: String): PromoRedemptionResult {
+        guardTransactionsAllowed("redeemPromoCode")
+        if (config.tokens.redeemPromoCode.isNullOrEmpty()) {
+            throw SalesError.InvalidState(
+                "redeemPromoCode token not configured — regenerate SalesCentral.json from the admin's SDK config card",
+            )
+        }
+        val body = JSONObject().put("code", normalisePromoCode(code))
+        val resp = request(
+            SalesConfig.Endpoint.REDEEM_PROMO_CODE,
+            method = "POST",
+            body = body,
+            attachUserToken = true,
+        )
+        val result = PromoRedemptionResult.fromJson(resp)
+        if (result is PromoRedemptionResult.Redeemed && result.user != null) {
+            synchronized(lock) { _currentUser = result.user }
+        }
+        SalesLog.info(
+            SalesLog.Category.SDK,
+            when (result) {
+                is PromoRedemptionResult.Redeemed -> "redeemPromoCode — +${result.redemption.credits} credits"
+                is PromoRedemptionResult.Rejected -> "redeemPromoCode — rejected: ${result.rawReason}"
+            },
+        )
+        return result
+    }
+
+    // ------------------------------------------------------------------
     // Engagement — analytics outbox
     // ------------------------------------------------------------------
 
@@ -1044,6 +1092,7 @@ class SalesClient(
         SalesConfig.Endpoint.APPLY_PURCHASES,
         SalesConfig.Endpoint.SPEND_CREDITS,
         SalesConfig.Endpoint.CLAIM_REWARD,
+        SalesConfig.Endpoint.REDEEM_PROMO_CODE,
     )
 
     /**
@@ -1737,3 +1786,14 @@ class SalesClient(
         }
     }
 }
+
+/**
+ * 1.7.0: a promo code as the server stores it — NFKC, upper-case, ASCII A-Z0-9 only (the server's
+ * utils/promoCodes.normaliseCode; the server's answer stays authoritative). The raw input is cut to
+ * 128 UTF-16 units first, like the server's `slice(0, 128)`.
+ */
+internal fun normalisePromoCode(input: String): String =
+    java.text.Normalizer.normalize(input.take(128), java.text.Normalizer.Form.NFKC)
+        .uppercase(java.util.Locale.ROOT)
+        .filter { it in 'A'..'Z' || it in '0'..'9' }
+        .take(128)

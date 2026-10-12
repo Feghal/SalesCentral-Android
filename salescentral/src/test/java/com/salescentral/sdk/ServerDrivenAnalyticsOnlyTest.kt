@@ -50,6 +50,7 @@ class ServerDrivenAnalyticsOnlyTest {
             "applyReceipts" to { client.applyReceipts(listOf("r")) },
             "spendCredits" to { client.spendCredits(1, "t") },
             "claimReward" to { client.claimReward() },
+            "redeemPromoCode" to { client.redeemPromoCode("LAUNCH50") },
             "restorePurchases" to { client.restorePurchases(listOf("r")) },
         )) {
             val err = runCatching { call() }.exceptionOrNull()

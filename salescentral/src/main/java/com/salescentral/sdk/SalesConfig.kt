@@ -61,6 +61,7 @@ class SalesConfig(
             Endpoint.CURRENT_SUBSCRIPTION -> tokens.currentSubscription
             Endpoint.SPEND_CREDITS -> tokens.spendCredits
             Endpoint.CLAIM_REWARD -> tokens.claimReward ?: "" // guarded in SalesClient.claimReward()
+            Endpoint.REDEEM_PROMO_CODE -> tokens.redeemPromoCode ?: "" // guarded in SalesClient.redeemPromoCode()
             Endpoint.RECORD_SESSION -> tokens.recordSession
             Endpoint.RECORD_EVENT -> tokens.recordEvent
             Endpoint.ATTEST_CHALLENGE -> tokens.attestChallenge
@@ -80,6 +81,7 @@ class SalesConfig(
         CURRENT_SUBSCRIPTION,
         SPEND_CREDITS,
         CLAIM_REWARD,
+        REDEEM_PROMO_CODE,
         RECORD_SESSION,
         RECORD_EVENT,
         ATTEST_CHALLENGE,
@@ -106,6 +108,11 @@ class SalesConfig(
          * config card to pick it up.
          */
         val claimReward: String? = null,
+        /**
+         * 1.7.0, optional — configs generated before promo codes existed don't have it.
+         * Regenerate SalesCentral.json from the admin's SDK config card to pick it up.
+         */
+        val redeemPromoCode: String? = null,
     )
 
     companion object {
@@ -192,6 +199,9 @@ class SalesConfig(
                     // Optional — older configs predate retention rewards. Calling
                     // claimReward() without it throws a descriptive InvalidState.
                     claimReward = t.optString("claimReward", "").ifEmpty { null },
+                    // Optional — configs from before 1.7.0 predate promo codes. Calling
+                    // redeemPromoCode() without it throws a descriptive InvalidState.
+                    redeemPromoCode = t.optString("redeemPromoCode", "").ifEmpty { null },
                 ),
                 playIntegrity = raw.optBoolean("playIntegrity", false),
             )
@@ -201,5 +211,5 @@ class SalesConfig(
 
 /** SDK constants. Updated when the package is released. */
 object SDKMetadata {
-    const val version = "1.6.3"
+    const val version = "1.7.0"
 }

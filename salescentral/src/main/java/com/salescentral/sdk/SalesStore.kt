@@ -301,6 +301,16 @@ class SalesStore(val client: SalesClient) {
         return result
     }
 
+    /** 1.7.0: see [SalesClient.isPromoCodeRedemptionAvailable]. */
+    val isPromoCodeRedemptionAvailable: Boolean get() = client.isPromoCodeRedemptionAvailable
+
+    /** 1.7.0: see [SalesClient.redeemPromoCode]; on success [user] becomes the server's fresh user. */
+    suspend fun redeemPromoCode(code: String): PromoRedemptionResult {
+        val result = client.redeemPromoCode(code)
+        if (result is PromoRedemptionResult.Redeemed && result.user != null) _user.value = result.user
+        return result
+    }
+
     /** Set a single user property. See [SalesClient.setUserProperty]. */
     suspend fun setUserProperty(key: String, value: SalesPropertyValue?) {
         try {

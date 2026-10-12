@@ -138,6 +138,19 @@ class AttestTest {
     }
 
     @Test
+    fun `redeemPromoCode is an asserted call`() = rigTest { rig ->
+        rig.server.routes["666666666666"] = 200 to """{ "ok": false, "error": "code_expired" }"""
+
+        val result = rig.client.redeemPromoCode("LAUNCH50")
+
+        assertTrue(result is PromoRedemptionResult.Rejected)
+        val sent = rig.server.calls("666666666666").single()
+        assertTrue("signed with the device attestation", sent.headers.containsKey("x-attest-assertion"))
+        assertEquals("stored-key", sent.headers["x-attest-key-id"])
+        assertEquals(listOf("stored-key"), rig.attest.assertionKeyIds)
+    }
+
+    @Test
     fun `calls queued behind a token_key_mismatch keep the user token they were made with`() = rigTest { rig ->
         rig.attest.assertionLatencyMs = 20
         var spends = 0

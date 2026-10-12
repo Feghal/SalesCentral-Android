@@ -85,6 +85,7 @@ object TestFixtures {
         attestChallenge = "222222222222",
         attestKey = "333333333333",
         claimReward = "444444444444",
+        redeemPromoCode = "666666666666",
     )
 
     fun config(store: TokenStore = InMemoryTokenStore()): SalesConfig = SalesConfig(
