@@ -4,6 +4,20 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.8.0] - 2026-11-27
+
+Additive: Play Billing's own code on its failures. Same wire protocol; source-compatible with 1.7.0.
+
+### Added
+- **`SalesError.Network.billingResponseCode`** — Google Play Billing's `BillingResponseCode` when it refused a call:
+  the connection, a product query (`loadProducts()`), or the purchase query of an already-owned purchase;
+  `SERVICE_TIMEOUT` (`-3`) for a connection or call Play never answered. `BILLING_UNAVAILABLE` (`3`) and
+  `FEATURE_NOT_SUPPORTED` (`-2`) are an out-of-date Play Store far more often than a network problem — an app can now
+  offer the update without parsing the message. Null for every other `Network` error.
+
+### Unchanged
+- The messages (they still end with `(<code>)`) and which failures are retried.
+
 ## [1.7.0] - 2026-10-12
 
 Additive: promo codes. Same wire protocol for every existing call; `redeemPromoCode` needs a server with the promo-codes endpoint and the `redeemPromoCode` token in SalesCentral.json (regenerate it from the admin's SDK config card).

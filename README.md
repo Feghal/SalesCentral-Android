@@ -168,7 +168,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.7.0")
+    implementation("com.github.Feghal:SalesCentral-Android:1.8.0")
 }
 ```
 
@@ -602,6 +602,15 @@ starts with `android_keystore:`). Since 1.6.0, for one of Google's retryable
 codes, such a call is first offered to the server's outage policy, so you see
 this error only when the server would not admit the call without a token; any
 other code surfaces at once (see "Play Integrity: trust and outages").
+`SalesError.Network.billingResponseCode` (1.8.0) is set when Google Play
+Billing refused a call — the connection, `loadProducts()`, or the purchase
+query behind an already-owned purchase: its `BillingResponseCode`.
+`3` BILLING_UNAVAILABLE (Google lists an out-of-date Play Store first, then an
+unsupported country or no Google account) and `-2` FEATURE_NOT_SUPPORTED (the
+device's Play Store cannot serve the call — no fallback since Billing 8) are
+the device's Play Store, not the network: offer the Play Store update rather
+than "try again". `-3` SERVICE_TIMEOUT also marks a call Play never answered.
+The message still ends with the code, as before.
 `SalesError.Http` with code `integrity_unavailable` (HTTP 503, servers from
 2026-10) means the server could not verify this device right now (Google
 down or refusing the app's setup, the server's own limits): nothing is wrong
