@@ -11,9 +11,10 @@ Additive: Play Billing's own code on its failures. Same wire protocol; source-co
 ### Added
 - **`SalesError.Network.billingResponseCode`** — Google Play Billing's `BillingResponseCode` when it refused a call:
   the connection, a product query (`loadProducts()`), or the purchase query of an already-owned purchase;
-  `SERVICE_TIMEOUT` (`-3`) for a connection or call Play never answered. `BILLING_UNAVAILABLE` (`3`) and
-  `FEATURE_NOT_SUPPORTED` (`-2`) are an out-of-date Play Store far more often than a network problem — an app can now
-  offer the update without parsing the message. Null for every other `Network` error.
+  `SERVICE_TIMEOUT` (`-3`) for a connection or call Play never answered. `FEATURE_NOT_SUPPORTED` (`-2`) is the
+  device's Play Store — an app can now offer its update without parsing the message; `BILLING_UNAVAILABLE` (`3`) is
+  an out-of-date Play Store or a country / account Play cannot bill, so not by itself a reason to ask for an update.
+  Null for every other `Network` error.
 
 ### Unchanged
 - The messages (they still end with `(<code>)`) and which failures are retried.

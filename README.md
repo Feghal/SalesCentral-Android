@@ -605,11 +605,13 @@ other code surfaces at once (see "Play Integrity: trust and outages").
 `SalesError.Network.billingResponseCode` (1.8.0) is set when Google Play
 Billing refused a call — the connection, `loadProducts()`, or the purchase
 query behind an already-owned purchase: its `BillingResponseCode`.
-`3` BILLING_UNAVAILABLE (Google lists an out-of-date Play Store first, then an
-unsupported country or no Google account) and `-2` FEATURE_NOT_SUPPORTED (the
-device's Play Store cannot serve the call — no fallback since Billing 8) are
-the device's Play Store, not the network: offer the Play Store update rather
-than "try again". `-3` SERVICE_TIMEOUT also marks a call Play never answered.
+`-2` FEATURE_NOT_SUPPORTED is the device's Play Store, not the network (it
+cannot serve the call — no fallback since Billing 8): offer the Play Store
+update rather than "try again". `3` BILLING_UNAVAILABLE is not only an
+out-of-date Play Store but also a country where Google Play sells nothing, or
+an account Play cannot bill — an update prompt misleads those users, so treat
+it as "purchases are not available here" rather than "update". `-3`
+SERVICE_TIMEOUT also marks a call Play never answered.
 The message still ends with the code, as before.
 `SalesError.Http` with code `integrity_unavailable` (HTTP 503, servers from
 2026-10) means the server could not verify this device right now (Google

@@ -47,7 +47,9 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
          * with no fallback since Billing 8), `2` SERVICE_UNAVAILABLE, `-1`
          * SERVICE_DISCONNECTED; `-3` SERVICE_TIMEOUT also for a call or
          * connection Play never answered. Null for anything else. Lets an app
-         * tell "update the Play Store" from "you're offline"; the same code is
+         * tell Play refusing from "you're offline" — and `-2` ("update the
+         * Play Store") from `3` (that, or a country or account Play cannot
+         * bill: not by itself a reason to ask for an update); the same code is
          * still at the end of the message, `(<code>)`.
          */
         val billingResponseCode: Int? = null,
