@@ -20,7 +20,8 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
      * The transport itself failed (DNS, TLS, offline, etc.) — or, since the
      * device attestation rides on every asserted call, Play Integrity could
      * not produce a token (the message reads `play_integrity: <NAME> (<code>)`
-     * and [integrityErrorCode] is set).
+     * and [integrityErrorCode] is set) — or Google Play Billing refused a call
+     * ([billingResponseCode] is set).
      */
     class Network @JvmOverloads constructor(
         detail: String,
@@ -35,6 +36,21 @@ sealed class SalesError(message: String, cause: Throwable? = null) : Exception(m
          * "update the Play Store" from "you're offline".
          */
         val integrityErrorCode: Int? = null,
+        /**
+         * Set when Google Play Billing refused the call (since 1.8.0): its
+         * `BillingClient.BillingResponseCode` — the connection
+         * (`startConnection`), a product query (`loadProducts`) or a purchase
+         * query. E.g. `3` BILLING_UNAVAILABLE (Google's first cause: an
+         * out-of-date Play Store; also an unsupported country, no Google
+         * account), `-2` FEATURE_NOT_SUPPORTED (this device's Play Store cannot
+         * serve the call — `queryProductDetailsAsync` on a Play too old for it,
+         * with no fallback since Billing 8), `2` SERVICE_UNAVAILABLE, `-1`
+         * SERVICE_DISCONNECTED; `-3` SERVICE_TIMEOUT also for a call or
+         * connection Play never answered. Null for anything else. Lets an app
+         * tell "update the Play Store" from "you're offline"; the same code is
+         * still at the end of the message, `(<code>)`.
+         */
+        val billingResponseCode: Int? = null,
     ) : SalesError("Network error: $detail")
 
     /** A precondition wasn't met locally (e.g. no token, invalid input). */

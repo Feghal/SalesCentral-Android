@@ -159,9 +159,15 @@ internal class BillingClientPlayStore internal constructor(
                 }
             })
             val result = withTimeoutOrNull(connectTimeoutMs) { deferred.await() }
-                ?: throw SalesError.Network("Play Billing connection timed out after ${connectTimeoutMs / 1000}s")
+                ?: throw SalesError.Network(
+                    "Play Billing connection timed out after ${connectTimeoutMs / 1000}s",
+                    billingResponseCode = BillingClient.BillingResponseCode.SERVICE_TIMEOUT,
+                )
             if (result.responseCode != BillingClient.BillingResponseCode.OK) {
-                throw SalesError.Network("Play Billing connection failed: ${result.debugMessage} (${result.responseCode})")
+                throw SalesError.Network(
+                    "Play Billing connection failed: ${result.debugMessage} (${result.responseCode})",
+                    billingResponseCode = result.responseCode,
+                )
             }
             SalesLog.info(SalesLog.Category.OBSERVER, "Play Billing connected")
         }

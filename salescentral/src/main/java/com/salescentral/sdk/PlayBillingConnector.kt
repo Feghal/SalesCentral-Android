@@ -374,6 +374,7 @@ class PlayBillingConnector internal constructor(
                 throw SalesError.Network(
                     "Play product query failed: ${result.billingResult.debugMessage} " +
                         "(${result.billingResult.responseCode})",
+                    billingResponseCode = result.billingResult.responseCode,
                 )
             }
             result.products.forEach { found[it.productId] = it }
@@ -599,6 +600,7 @@ class PlayBillingConnector internal constructor(
             if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
                 throw SalesError.Network(
                     "Play purchase query failed: ${result.billingResult.debugMessage} (${result.billingResult.responseCode})",
+                    billingResponseCode = result.billingResult.responseCode,
                 )
             }
             val purchase = result.purchases.firstOrNull { productId in it.products }

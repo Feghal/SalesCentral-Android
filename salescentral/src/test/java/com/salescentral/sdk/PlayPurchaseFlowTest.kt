@@ -350,6 +350,7 @@ class PlayPurchaseFlowTest {
             rig.connector.purchase(activity, FakePlayStore.productDetails(weekly, ProductType.SUBS, listOf("weekly-base")))
         }.exceptionOrNull()
         assertTrue("$thrown", thrown is SalesError.Network)
+        assertEquals(BillingResponseCode.SERVICE_TIMEOUT, (thrown as SalesError.Network).billingResponseCode)
 
         // The purchase lock is free again: the next purchase goes ahead.
         rig.play.hangQueries = false
@@ -381,5 +382,6 @@ class PlayPurchaseFlowTest {
         }.exceptionOrNull()
 
         assertTrue(thrown is SalesError.Network)
+        assertEquals(BillingResponseCode.SERVICE_DISCONNECTED, (thrown as SalesError.Network).billingResponseCode)
     }
 }

@@ -64,6 +64,20 @@ class PlayBillingConnectorTest {
     }
 
     @Test
+    fun `a product query Play refuses is a Network error carrying Play's code`() = rigTest { rig ->
+        rig.bootstrap()
+        rig.play.productQueryCode = BillingResponseCode.FEATURE_NOT_SUPPORTED
+
+        val thrown = runCatching { rig.connector.loadProducts(listOf(weekly)) }.exceptionOrNull()
+
+        assertTrue("$thrown", thrown is SalesError.Network)
+        thrown as SalesError.Network
+        assertEquals(BillingResponseCode.FEATURE_NOT_SUPPORTED, thrown.billingResponseCode)
+        assertEquals(null, thrown.integrityErrorCode)
+        assertTrue("the code is still in the message", thrown.message!!.endsWith("(${BillingResponseCode.FEATURE_NOT_SUPPORTED})"))
+    }
+
+    @Test
     fun `a product of a type the SDK does not know is asked for as both`() = rigTest { rig ->
         rig.bootstrap("""{ "productId": "x.future", "type": "something_new", "effects": [] }""")
 

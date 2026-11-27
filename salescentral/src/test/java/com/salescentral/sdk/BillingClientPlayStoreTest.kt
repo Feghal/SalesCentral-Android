@@ -117,6 +117,7 @@ class BillingClientPlayStoreTest {
 
         assertTrue(thrown is SalesError.Network)
         assertTrue(thrown!!.message!!.contains("(${BillingResponseCode.SERVICE_DISCONNECTED})"))
+        assertEquals(BillingResponseCode.SERVICE_DISCONNECTED, (thrown as SalesError.Network).billingResponseCode)
     }
 
     @Test
@@ -131,6 +132,7 @@ class BillingClientPlayStoreTest {
 
         assertTrue(thrown is SalesError.Network)
         assertTrue(thrown!!.message!!.contains("timed out"))
+        assertEquals("a connection Play never answered", BillingResponseCode.SERVICE_TIMEOUT, (thrown as SalesError.Network).billingResponseCode)
         // Not wedged: the connection lock was released.
         fake.onStartConnection = { fake.ready = true; it.onBillingSetupFinished(FakePlayStore.result(BillingResponseCode.OK)) }
         playStore.ensureReady()
@@ -146,6 +148,8 @@ class BillingClientPlayStoreTest {
         val thrown = runCatching { store(fake).ensureReady() }.exceptionOrNull()
 
         assertEquals("Network error: Play Billing connection failed: unavailable (3)", thrown?.message)
+        assertEquals(BillingResponseCode.BILLING_UNAVAILABLE, (thrown as SalesError.Network).billingResponseCode)
+        assertEquals("not a Play Integrity failure", null, thrown.integrityErrorCode)
     }
 
     @Test
