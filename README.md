@@ -168,7 +168,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.8.0")
+    implementation("com.github.Feghal:SalesCentral-Android:1.8.1")
 }
 ```
 

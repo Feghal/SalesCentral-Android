@@ -1335,10 +1335,12 @@ class SalesClient(
     /**
      * What an asserted call proves itself with when it cannot ride the
      * device's trust: a fresh [Assertion], or — when Play could not issue a
-     * token for one of Google's retryable reasons, or the server could not
-     * verify the registration (`503 integrity_unavailable`), and the server
-     * speaks the protocol — [Unavailable]: the call becomes a claim and the
-     * server's outage policy decides (`central_sales_rest/utils/integrityTrust.js`).
+     * token, or the server could not verify the registration (`503
+     * integrity_unavailable`), and the server speaks the protocol —
+     * [Unavailable]: the call becomes a claim and the server decides
+     * (`central_sales_rest/utils/integrityTrust.js`). Its outage policy weighs
+     * Google's retryable codes; any other code it refuses, and since 1.8.1 it
+     * still hears it, so it can log why a device cannot attest.
      */
     private sealed class Proof {
         class Assertion(val headers: Map<String, String>) : Proof()
@@ -1348,27 +1350,26 @@ class SalesClient(
     private suspend fun integrityProof(bodyData: ByteArray): Proof = try {
         Proof.Assertion(attestHeaders(ensureAttestedKeyId(), bodyData))
     } catch (e: SalesError) {
+        reportUnusableIntegrity(e)
         val code = unavailableCode(e)
         // Only to a server that advertised the protocol in the challenge this
         // attempt just fetched: an older one would refuse the claim anyway.
-        if (code == null || serverIntegrityTrust == null) {
-            reportUnusableIntegrity(e)
-            throw e
-        }
+        if (code == null || serverIntegrityTrust == null) throw e
         Proof.Unavailable(code, e)
     }
 
     /**
      * The code an `unavailable:<code>` claim carries for [e], or null when
-     * [e] is not "Google could not answer": one of Google's retryable
-     * IntegrityErrorCodes ([RETRYABLE_INTEGRITY_CODES], 0 for a request Play
-     * never answered), or 0 when the server could not ask Google about the
-     * registration. Anything else — an outdated Play Store, the API not
-     * enabled, an invalid project number, a failed verdict, a server that
-     * cannot be reached — is no outage, and surfaces as it is.
+     * Play never ran: the IntegrityErrorCode Play reported (0 for a request
+     * it never answered), or 0 when the server could not ask Google about the
+     * registration. Only Google's retryable codes ([RETRYABLE_INTEGRITY_CODES])
+     * are an outage; the server refuses the others (no Play Store, outdated
+     * Play services, the API not enabled…) and the call surfaces the device's
+     * own error, as before 1.8.1. A failed verdict or a server that cannot be
+     * reached carries no code and surfaces as it is.
      */
     private fun unavailableCode(e: SalesError): Int? = when {
-        e is SalesError.Network && e.integrityErrorCode != null -> e.integrityErrorCode.takeIf { it in RETRYABLE_INTEGRITY_CODES }
+        e is SalesError.Network && e.integrityErrorCode != null -> e.integrityErrorCode
         e is SalesError.Http && e.status == 503 && e.errorCode == "integrity_unavailable" -> 0
         else -> null
     }
@@ -1536,10 +1537,11 @@ class SalesClient(
      * Play Integrity token. Only `401 attestation_required` (trust missing or
      * stale) costs a token, and the call is retried once with it.
      *
-     * When Play cannot issue that token for one of Google's retryable
-     * reasons, the call goes out as an `unavailable:<code>` claim — signed when
-     * there is a device key — and the server's outage policy decides; a claim
-     * it refuses surfaces the device's own error, as 1.4.3 did. A token the
+     * When Play cannot issue that token, the call goes out as an
+     * `unavailable:<code>` claim — signed when there is a device key — and the
+     * server decides: its outage policy for Google's retryable reasons, a
+     * refusal for any other (sent since 1.8.1, so the server can log it). A
+     * claim it refuses surfaces the device's own error, as 1.4.3 did. A token the
      * server could not verify (`503 integrity_unavailable`) is the answer: the
      * token call carries the device key's signature (1.6.1), so the server has
      * already weighed the outage grace on it (1.6.0 sent a second, claim call).

@@ -4,6 +4,23 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.8.1] - 2026-12-03
+
+The server now hears why a phone cannot attest. Source-compatible with 1.8.0; nothing changes for the app.
+
+### Changed
+- **Every Play Integrity error code now reaches the server.** When Play cannot issue a token, the call still goes out
+  as an `unavailable:<code>` claim, as 1.6.0 does for Google's retryable codes, and now also for the others: no Play
+  Store (`-2`), Play services missing or outdated (`-6`, `-15`), an outdated Play Store (`-14`), the API not
+  available (`-1`)… The server refuses those (`401 attestation_required`) and logs the code, so phones that fail
+  before ever reaching it (Huawei and other phones without Google Play, emulators) can be counted and told apart.
+  Before, they failed on the phone and the server saw only the challenge request.
+
+### Unchanged
+- What the app sees: the call still fails with the device's own `SalesError.Network`, `integrityErrorCode` set,
+  and the error is still logged once per code. The session and the stored key are kept.
+- To a server that does not advertise the Play Integrity protocol, nothing is sent, as before.
+
 ## [1.8.0] - 2026-11-27
 
 Additive: Play Billing's own code on its failures. Same wire protocol; source-compatible with 1.7.0.

@@ -65,6 +65,8 @@ class IntegrityTrustTest {
         const val SPENT = """{ "balance": 5, "locked": 0 }"""
         const val ASSERTION_REQUIRED = """{ "ok": false, "error": "attestation_required", "assertionRequired": true }"""
         const val INTEGRITY_UNAVAILABLE = """{ "ok": false, "error": "integrity_unavailable" }"""
+        // What the server answers a claim whose code is not an outage.
+        const val ATTESTATION_REQUIRED = """{ "ok": false, "error": "attestation_required" }"""
         val RESTORED = TestFixtures.bundleJson().dropLast(1) + """, "restored": false, "applied": [] }"""
 
         fun sha256(b: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(b)
@@ -753,13 +755,32 @@ class IntegrityTrustTest {
     }
 
     @Test
-    fun `codes that are not an outage are never claimed`() = rigTest(advertised = 86_400) { rig ->
-        for (code in listOf(-1, -2, -9, -14, -15, -16, -18)) {
+    fun `codes that are not an outage are still claimed, so the server can log why`() = rigTest(advertised = 86_400) { rig ->
+        // The server refuses them (only retryable codes reach its outage
+        // policy); the call then surfaces the device's own error, as before.
+        rig.server.claim = { 401 to ATTESTATION_REQUIRED }
+        val codes = listOf(-1, -2, -9, -14, -15, -16, -18)
+        for (code in codes) {
             rig.attest.assertionError = SalesError.Network("play_integrity: ($code)", integrityErrorCode = code)
             val thrown = runCatching { rig.client.spendCredits(1, "c$code") }.exceptionOrNull()
             assertTrue("$code: $thrown", thrown is SalesError.Network && thrown.integrityErrorCode == code)
         }
-        assertTrue("no claim sent", rig.server.calls(SPEND).none { rig.server.kind(it) == "claim" })
+        val claimed = rig.server.calls(SPEND).filter { rig.server.kind(it) == "claim" }.map { rig.server.assertion(it)!!.split(':')[1].toInt() }
+        assertEquals(codes, claimed)
+        assertEquals("the session survives", "user-jwt", rig.store.read())
+        assertEquals("stored-key", rig.store.readAttestKeyId())
+    }
+
+    @Test
+    fun `a first launch on a phone without Play reports its code on the bootstrap`() = rigTest(storedKey = null, userToken = null) { rig ->
+        rig.attest.registrationError = SalesError.Network("play_integrity: PLAY_STORE_NOT_FOUND (-2)", integrityErrorCode = -2)
+        rig.server.claim = { 401 to ATTESTATION_REQUIRED }
+
+        val thrown = runCatching { rig.client.ensureUser(UserContext()) }.exceptionOrNull()
+
+        assertTrue("$thrown", thrown is SalesError.Network && thrown.integrityErrorCode == -2)
+        assertEquals("unavailable:-2", rig.server.assertion(rig.server.calls(CREATE).single()))
+        assertNull(rig.store.read())
     }
 
     @Test
