@@ -111,6 +111,15 @@ class SalesClient(
 
     private val lock = Any()
 
+    /**
+     * Bumped (under [lock], together with the token and user) whenever [linkAccount] switches
+     * the session. A request remembers the epoch it was sent in; when its answer lands in a later
+     * epoch it belongs to the abandoned session, so it must not write a token, replace the user,
+     * or wipe the new session on a 401.
+     */
+    private var sessionEpoch = 0L
+    private fun currentEpoch(): Long = synchronized(lock) { sessionEpoch }
+
     private var _currentUser: SalesUser? = null
     private var _configuredProducts: List<SalesProduct> = emptyList()
     private var _paywallsByKey: Map<String, SalesPaywall> = emptyMap()
@@ -229,6 +238,7 @@ class SalesClient(
      */
     suspend fun ensureUser(context: UserContext = defaultUserContext()): SalesUser {
         context.clientId = clientId() // idempotent-create key (see clientId())
+        val epoch = currentEpoch()
         val attachUserToken = tokenStore.read() != null
         val body = context.toJson()
         // Concurrent calls that would send the identical request — the
@@ -238,7 +248,7 @@ class SalesClient(
         // token, new context) is never merged. Keyed by the canonical body
         // plus whether a user token rides along, so the tokenless re-mint
         // inside a 403 token_key_mismatch never joins the fetch it repairs.
-        val key = JsonUtil.canonical(body) + if (attachUserToken) "#token" else "#tokenless"
+        val key = JsonUtil.canonical(body) + (if (attachUserToken) "#token" else "#tokenless") + "@$epoch"
         val (fetch, owner) = synchronized(userFetchLock) {
             userFetchesInFlight[key]?.let { it to false } ?: run {
                 val started = requestScope.async(start = CoroutineStart.LAZY) {
@@ -249,6 +259,7 @@ class SalesClient(
                             body = body,
                             attachUserToken = attachUserToken,
                         ),
+                        epoch,
                     )
                 }
                 userFetchesInFlight[key] = started
@@ -285,12 +296,22 @@ class SalesClient(
      * Common path for every endpoint that returns a config bundle.
      * Persists the rotated token, refreshes the in-memory caches.
      */
-    private fun absorbBundle(resp: JSONObject): SalesUser {
-        absorbAnalyticsOnly(resp)
-        val token = resp.optString("token", "")
+    private fun absorbBundle(resp: JSONObject, epoch: Long): SalesUser {
         val user = resp.optJSONObject("user")?.let { SalesUser.fromJson(it) }
             ?: throw SalesError.Decoding("bundle response: missing 'user'")
-        if (token.isNotEmpty()) tokenStore.write(token)
+        // Check and write the token under the lock so a switch cannot interleave.
+        val token = resp.optString("token", "")
+        val stale = synchronized(lock) {
+            if (epoch != sessionEpoch) true else {
+                if (token.isNotEmpty()) tokenStore.write(token)
+                false
+            }
+        }
+        if (stale) {
+            SalesLog.info(SalesLog.Category.SDK, "dropped a bundle answered after an account switch")
+            return currentUser ?: user
+        }
+        absorbAnalyticsOnly(resp)
         // A user now exists: anything queued before it (app_launch fired
         // ahead of bootstrap, an offline stretch) can go. Fire and forget so
         // bootstrap latency isn't extended by the flush.
@@ -372,13 +393,14 @@ class SalesClient(
             // read as "leave this key alone" server-side.
             wire.put(key, value?.toJsonValue() ?: JSONObject.NULL)
         }
+        val epoch = currentEpoch()
         val resp = request(
             SalesConfig.Endpoint.CREATE_OR_FETCH_USER,
             method = "POST",
             body = JSONObject().put("properties", wire),
             attachUserToken = true,
         )
-        return absorbBundle(resp)
+        return absorbBundle(resp, epoch)
     }
 
     /**
@@ -754,8 +776,13 @@ class SalesClient(
         if (switched) {
             val token = resp.optString("token", "")
             if (token.isEmpty()) throw SalesError.Decoding("linkAccount response: switched without 'token'")
-            tokenStore.write(token)
-            synchronized(lock) { _currentUser = user }
+            // Token, user and epoch change together: from here every request sent before the
+            // switch is stale (see [sessionEpoch]).
+            synchronized(lock) {
+                tokenStore.write(token)
+                _currentUser = user
+                sessionEpoch++
+            }
             SalesLog.info(SalesLog.Category.SDK, "linkAccount — switched to the account holder's session (user=${user.id})")
             try {
                 ensureUser()
@@ -1796,6 +1823,7 @@ class SalesClient(
         isAttestRetry: Boolean = false,
     ): JSONObject {
         val url = config.urlFor(endpoint)
+        val epoch = currentEpoch()
         val headers = mutableMapOf<String, String>()
         headers["x-app-key"] = config.apiKey
         // The user token as of the call, read BEFORE waiting for a turn below
@@ -1867,7 +1895,7 @@ class SalesClient(
             if (resp.status == 403 && err.error == "token_key_mismatch" &&
                 endpoint in assertedEndpoints && attachUserToken && !isAttestRetry
             ) {
-                tokenStore.clear()
+                synchronized(lock) { if (epoch == sessionEpoch) tokenStore.clear() }
                 ensureUser()
                 return request(endpoint, method, body, attachUserToken, isAttestRetry = true)
             }
@@ -1879,14 +1907,20 @@ class SalesClient(
             // de-dupes back to the SAME guest rather than minting a new one —
             // a 401 is an expired session, not an identity reset.
             if (resp.status == 401 && err.error !in attestErrorCodes && err.error !in sessionKeepingErrorCodes) {
-                tokenStore.clear()
-                synchronized(lock) {
-                    _currentUser = null
-                    _paywallsByKey = emptyMap()
-                    _remoteConfigCache = emptyMap()
-                    _experimentAssignments = emptyMap()
+                // Only the session this request was sent in: a 401 for a pre-switch token that lands
+                // after linkAccount switched must not wipe the new session.
+                val wiped = synchronized(lock) {
+                    if (epoch != sessionEpoch) false else {
+                        tokenStore.clear()
+                        _currentUser = null
+                        _paywallsByKey = emptyMap()
+                        _remoteConfigCache = emptyMap()
+                        _experimentAssignments = emptyMap()
+                        true
+                    }
                 }
-                _webCheckout.value = null
+                if (wiped) _webCheckout.value = null
+                else SalesLog.info(SalesLog.Category.SDK, "ignored a 401 for a request sent before an account switch")
             }
             throw SalesError.Http(status = resp.status, errorCode = err.error, serverMessage = err.message)
         }

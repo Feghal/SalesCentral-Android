@@ -1,5 +1,9 @@
 package com.salescentral.sdk
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -208,5 +212,58 @@ class LinkAccountTest {
         assertEquals("holder", store.user.value!!.id)
         assertEquals("pro", store.subscription.value!!.premium.tier)
         assertTrue(transport.requests.last().url.endsWith("/dddddddddddd"))
+    }
+
+    private fun waitFor(cond: () -> Boolean) {
+        val until = System.currentTimeMillis() + 5_000
+        while (!cond()) {
+            if (System.currentTimeMillis() > until) throw AssertionError("timed out waiting")
+            Thread.sleep(5)
+        }
+    }
+
+    @Test
+    fun `a createOrFetchUser in flight before the switch cannot undo it`() = runBlocking {
+        val transport = FakeTransport()
+        val store = InMemoryTokenStore()
+        val client = bootstrapped(transport, store)
+
+        val gate = CompletableDeferred<Unit>()
+        transport.enqueueGated(200, TestFixtures.bundleJson().replace("jwt-1", "jwt-1b"), gate)
+        val stale = async(Dispatchers.Default) { client.ensureUser() }
+        waitFor { transport.requests.size == 2 }
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        transport.enqueue(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"))
+        val result = async(Dispatchers.Default) { client.linkAccount("id-tok") }.await()
+        gate.complete(Unit)
+        stale.await()
+
+        assertEquals("the post-switch refresh is its own request", 4, transport.requests.size)
+        assertEquals("jwt-holder", transport.requests.last().headers["x-user-token"])
+        assertEquals("jwt-holder", store.read())
+        assertEquals("holder", client.currentUser!!.id)
+        assertEquals("holder", result.user.id)
+    }
+
+    @Test
+    fun `a late 401 for a pre-switch request does not wipe the holder session`() = runBlocking {
+        val transport = FakeTransport()
+        val store = InMemoryTokenStore()
+        val client = bootstrapped(transport, store)
+
+        val gate = CompletableDeferred<Unit>()
+        transport.enqueueGated(401, """{ "error": "invalid_token" }""", gate)
+        val stale = async(Dispatchers.Default) { runCatching { client.ensureUser() } }
+        waitFor { transport.requests.size == 2 }
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        transport.enqueue(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"))
+        async(Dispatchers.Default) { client.linkAccount("id-tok") }.await()
+        gate.complete(Unit)
+        assertTrue(stale.await().exceptionOrNull() is SalesError.Http)
+
+        assertEquals("jwt-holder", store.read())
+        assertEquals("holder", client.currentUser!!.id)
     }
 }
