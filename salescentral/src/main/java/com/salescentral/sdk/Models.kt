@@ -1,6 +1,7 @@
 package com.salescentral.sdk
 
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.time.Instant
 
 // Models that mirror the SalesCentral response shapes. All parsing is
@@ -572,6 +573,70 @@ data class RestoreResult(
                     JsonUtil.optString(ea, key)?.let { key to it }
                 }.toMap()
             },
+        )
+    }
+}
+
+/** A web price: [amount] exactly as the server's JSON number was written, in ISO [currency]. */
+data class WebPrice(val amount: BigDecimal, val currency: String)
+
+/**
+ * A product sold on the web (FreeKassa), from the bootstrap's `webCheckout`.
+ * [period] is the renewal period of an auto-renewing subscription (`"month"`),
+ * [durationDays] the length of a pass; [androidOnly] marks a product that only
+ * the Android app sells (a consumable).
+ */
+data class WebProduct(
+    val productId: String,
+    val type: String,
+    val displayName: String,
+    val description: String,
+    val effects: List<ProductEffect>,
+    val price: WebPrice,
+    val period: String?,
+    val durationDays: Int?,
+    val androidOnly: Boolean,
+) {
+    val isSubscription: Boolean
+        get() = type == SalesProduct.TYPE_AUTO_RENEWABLE_SUBSCRIPTION || type == SalesProduct.TYPE_LEGACY_SUBSCRIPTION
+
+    /** A non-renewing subscription: a pass of [durationDays] paid once. */
+    val isPass: Boolean get() = type == SalesProduct.TYPE_NON_RENEWING_SUBSCRIPTION
+
+    val isConsumable: Boolean get() = type == SalesProduct.TYPE_CONSUMABLE
+
+    companion object {
+        /** Null for an entry without a `productId` or a numeric `price.amount`. */
+        internal fun fromJson(o: JSONObject): WebProduct? {
+            val productId = JsonUtil.optString(o, "productId")?.takeIf { it.isNotEmpty() } ?: return null
+            val priceObj = o.optJSONObject("price") ?: return null
+            val amount = (priceObj.opt("amount") as? Number)?.let { runCatching { BigDecimal(it.toString()) }.getOrNull() }
+                ?: return null
+            return WebProduct(
+                productId = productId,
+                type = o.optString("type", ""),
+                displayName = o.optString("displayName", ""),
+                description = o.optString("description", ""),
+                effects = o.optJSONArray("effects")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { ProductEffect.fromJson(it) } }
+                } ?: emptyList(),
+                price = WebPrice(amount, JsonUtil.optString(priceObj, "currency") ?: "RUB"),
+                period = JsonUtil.optString(o, "period"),
+                durationDays = JsonUtil.optInt(o, "durationDays"),
+                androidOnly = JsonUtil.optBool(o, "androidOnly") ?: false,
+            )
+        }
+    }
+}
+
+/** The bootstrap's `webCheckout`: the web [provider] and what it sells. Absent when this user is not offered web payment. */
+data class WebCheckout(val provider: String, val products: List<WebProduct>) {
+    companion object {
+        internal fun fromJson(o: JSONObject): WebCheckout = WebCheckout(
+            provider = JsonUtil.optString(o, "provider") ?: "freekassa",
+            products = o.optJSONArray("products")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { WebProduct.fromJson(it) } }
+            } ?: emptyList(),
         )
     }
 }

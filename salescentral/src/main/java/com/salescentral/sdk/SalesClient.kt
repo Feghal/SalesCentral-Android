@@ -9,6 +9,9 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -124,6 +127,19 @@ class SalesClient(
     private var _superProperties: Map<String, Any?> = emptyMap()
 
     val currentUser: SalesUser? get() = synchronized(lock) { _currentUser }
+
+    private val _webCheckout = MutableStateFlow<WebCheckout?>(null)
+
+    /**
+     * The web (FreeKassa) products this user is offered, from the bootstrap's
+     * `webCheckout`; null when the server offers none. Replaced only by a
+     * response that carries the key, and cleared with the session.
+     */
+    val webCheckout: StateFlow<WebCheckout?> = _webCheckout.asStateFlow()
+
+    private fun absorbWebCheckout(resp: JSONObject) {
+        if (resp.has("webCheckout")) _webCheckout.value = resp.optJSONObject("webCheckout")?.let { WebCheckout.fromJson(it) }
+    }
 
     /**
      * Google Play SKU strings registered for this app in the SalesCentral
@@ -301,6 +317,7 @@ class SalesClient(
             }
             resp.optJSONObject("retention")?.let { _retentionStatus = RetentionStatus.fromJson(it) }
         }
+        absorbWebCheckout(resp)
         SalesLog.debug(
             SalesLog.Category.SDK,
             "absorbed bundle — user=${user.id} products=${configuredProductIds.size} " +
@@ -414,6 +431,7 @@ class SalesClient(
             resp.experimentAssignments?.let { _experimentAssignments = it }
         }
         absorbAnalyticsOnly(respJson)
+        absorbWebCheckout(respJson)
         return resp
     }
 
@@ -436,6 +454,7 @@ class SalesClient(
             _remoteConfigCache = emptyMap()
             _experimentAssignments = emptyMap()
         }
+        _webCheckout.value = null
         // The outbox is memory-only and unconditional here: anything queued
         // — including an event tracked moments ago that hasn't sent yet —
         // is gone, not just for this user but for good. Callers that need a
@@ -1802,6 +1821,7 @@ class SalesClient(
                     _remoteConfigCache = emptyMap()
                     _experimentAssignments = emptyMap()
                 }
+                _webCheckout.value = null
             }
             throw SalesError.Http(status = resp.status, errorCode = err.error, serverMessage = err.message)
         }

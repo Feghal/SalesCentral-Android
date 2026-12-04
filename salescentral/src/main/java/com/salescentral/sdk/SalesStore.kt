@@ -41,6 +41,9 @@ class SalesStore(val client: SalesClient) {
     private val _products = MutableStateFlow<List<SalesProduct>>(emptyList())
     val products: StateFlow<List<SalesProduct>> = _products.asStateFlow()
 
+    /** The web products this user is offered — the [SalesClient]'s own flow. */
+    val webCheckout: StateFlow<WebCheckout?> get() = client.webCheckout
+
     private val _lastError = MutableStateFlow<SalesError?>(null)
     val lastError: StateFlow<SalesError?> = _lastError.asStateFlow()
 

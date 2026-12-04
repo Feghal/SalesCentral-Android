@@ -357,6 +357,17 @@ object SalesCentral {
     }
 
     /**
+     * The web (FreeKassa) products this user is offered, from the bootstrap.
+     * Bootstraps first when nothing is bootstrapped yet (offline leaves it
+     * empty). Empty when the server offers no web checkout. Only reads the
+     * bundle, so it works in analytics-only mode too.
+     */
+    suspend fun loadWebProducts(): List<WebProduct> {
+        if (!store.didBootstrap) store.ensureBootstrapped()
+        return shared.webCheckout.value?.products.orEmpty()
+    }
+
+    /**
      * Force a refetch of the registered SKUs + Play lookup. Use after an
      * admin-panel change you want to pick up without restarting the app.
      * Otherwise [start] does this once per launch. Replaces the retained

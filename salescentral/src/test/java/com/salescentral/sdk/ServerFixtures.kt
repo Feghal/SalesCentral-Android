@@ -210,6 +210,60 @@ object ServerFixtures {
         "some_future_code",
     )
 
+    /**
+     * The bundle's `webCheckout` as the server emits it: the object returned by
+     * `webCheckoutFor` in `central_sales_rest/utils/freekassaAccess.js`, whose
+     * `products` come from `webCatalog` / `toWebProduct` over three enabled
+     * `provider: 'freekassa'` products (a month subscription, a 30-day pass, a
+     * 50-token consumable). Each entry is `serializeProductForSDK`'s output
+     * (`productId`, `type`, `displayName`, `description`, `effects`; no
+     * `subscriptionPeriod` because FreeKassa products carry none) plus `price`
+     * (`providerPrice`, currency defaulting to RUB), `period` (`freekassaPeriod`
+     * or null), `durationDays` (the `set_premium` effect's, or null) and
+     * `androidOnly` (`type === 'consumable'`). A null `period` / `durationDays`
+     * is sent as an explicit JSON null, not dropped.
+     */
+    const val WEB_CHECKOUT_JSON = """
+{
+  "provider": "freekassa",
+  "products": [
+    {
+      "productId": "goai.fk.month",
+      "type": "auto_renewable_subscription",
+      "displayName": "Premium, 1 month",
+      "description": "Auto-renewing monthly access",
+      "effects": [ { "type": "set_premium", "tier": "premium" } ],
+      "price": { "amount": 299, "currency": "RUB" },
+      "period": "month",
+      "durationDays": null,
+      "androidOnly": false
+    },
+    {
+      "productId": "goai.fk.pass30",
+      "type": "non_renewing_subscription",
+      "displayName": "Premium, 30 days",
+      "description": "30 days of access, paid once",
+      "effects": [ { "type": "set_premium", "tier": "premium", "durationDays": 30 } ],
+      "price": { "amount": 349.5, "currency": "RUB" },
+      "period": null,
+      "durationDays": 30,
+      "androidOnly": false
+    },
+    {
+      "productId": "goai.fk.tokens50",
+      "type": "consumable",
+      "displayName": "50 tokens",
+      "description": "A pack of 50 tokens",
+      "effects": [ { "type": "grant_credits", "amount": 50 } ],
+      "price": { "amount": 99, "currency": "RUB" },
+      "period": null,
+      "durationDays": null,
+      "androidOnly": true
+    }
+  ]
+}
+"""
+
     /** A createOrFetchUser bundle carrying [PRODUCTS_JSON] (plus [moreProducts], JSON objects). */
     fun bundleWithProducts(vararg moreProducts: String): String {
         val products = PRODUCTS_JSON.trim().removeSuffix("]").trimEnd() +
