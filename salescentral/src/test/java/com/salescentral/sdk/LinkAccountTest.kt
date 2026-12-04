@@ -4,6 +4,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -235,9 +238,9 @@ class LinkAccountTest {
 
         transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
         transport.enqueue(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"))
-        val result = async(Dispatchers.Default) { client.linkAccount("id-tok") }.await()
+        val result = withTimeout(10_000) { async(Dispatchers.Default) { client.linkAccount("id-tok") }.await() }
         gate.complete(Unit)
-        stale.await()
+        withTimeout(10_000) { stale.await() }
 
         assertEquals("the post-switch refresh is its own request", 4, transport.requests.size)
         assertEquals("jwt-holder", transport.requests.last().headers["x-user-token"])
@@ -259,10 +262,80 @@ class LinkAccountTest {
 
         transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
         transport.enqueue(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"))
-        async(Dispatchers.Default) { client.linkAccount("id-tok") }.await()
+        withTimeout(10_000) { async(Dispatchers.Default) { client.linkAccount("id-tok") }.await() }
         gate.complete(Unit)
-        assertTrue(stale.await().exceptionOrNull() is SalesError.Http)
+        assertTrue(withTimeout(10_000) { stale.await() }.exceptionOrNull() is SalesError.Http)
 
+        assertEquals("jwt-holder", store.read())
+        assertEquals("holder", client.currentUser!!.id)
+    }
+
+    /** A store that parks the absorb path inside writeServerAnalyticsOnly, widening the old check-then-act gap. */
+    private class BlockingStore(val inner: InMemoryTokenStore = InMemoryTokenStore()) : TokenStore by inner {
+        @Volatile var armed = false
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        override fun writeServerAnalyticsOnly(value: Boolean) {
+            if (armed) {
+                armed = false
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            inner.writeServerAnalyticsOnly(value)
+        }
+    }
+
+    @Test
+    fun `a switch landing while a stale bundle is being absorbed is not undone, even if the refresh fails`() = runBlocking {
+        val transport = FakeTransport()
+        val store = BlockingStore()
+        val client = TestFixtures.client(transport, store)
+        transport.enqueue(200, TestFixtures.bundleJson())
+        client.ensureUser()
+
+        transport.enqueue(200, TestFixtures.bundleJson(extras = """, "analyticsOnly": false""").replace("jwt-1", "jwt-1b"))
+        store.armed = true
+        val stale = async(Dispatchers.Default) { client.ensureUser() }
+        assertTrue(store.entered.await(5, TimeUnit.SECONDS))
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        transport.responder = { _ ->
+            if (transport.requests.size == 4) {
+                store.release.countDown()
+                Thread.sleep(300)
+                HttpTransport.Response(500, """{ "error": "boom" }""".toByteArray())
+            } else {
+                null
+            }
+        }
+        val result = withTimeout(10_000) { async(Dispatchers.Default) { client.linkAccount("id-tok") }.await() }
+        withTimeout(10_000) { stale.await() }
+
+        assertEquals("jwt-holder", store.read())
+        assertEquals("holder", client.currentUser!!.id)
+        assertEquals("holder", result.user.id)
+    }
+
+    @Test
+    fun `a 403 token_key_mismatch for a pre-switch request is thrown without a re-mint or a retry`() = runBlocking {
+        val transport = FakeTransport()
+        val store = InMemoryTokenStore()
+        val client = bootstrapped(transport, store)
+
+        val gate = CompletableDeferred<Unit>()
+        transport.enqueueGated(403, """{ "error": "token_key_mismatch" }""", gate)
+        val stale = async(Dispatchers.Default) { runCatching { client.spendCredits(1, "test") } }
+        waitFor { transport.requests.size == 2 }
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        transport.enqueue(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"))
+        withTimeout(10_000) { async(Dispatchers.Default) { client.linkAccount("id-tok") }.await() }
+        val before = transport.requests.size
+        gate.complete(Unit)
+        val error = withTimeout(10_000) { stale.await() }.exceptionOrNull()
+
+        assertTrue(error is SalesError.Http && error.status == 403)
+        assertEquals("no re-mint, no retry", before, transport.requests.size)
         assertEquals("jwt-holder", store.read())
         assertEquals("holder", client.currentUser!!.id)
     }

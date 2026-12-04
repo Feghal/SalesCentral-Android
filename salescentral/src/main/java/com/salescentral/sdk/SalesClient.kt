@@ -299,24 +299,13 @@ class SalesClient(
     private fun absorbBundle(resp: JSONObject, epoch: Long): SalesUser {
         val user = resp.optJSONObject("user")?.let { SalesUser.fromJson(it) }
             ?: throw SalesError.Decoding("bundle response: missing 'user'")
-        // Check and write the token under the lock so a switch cannot interleave.
+        // One locked block decides stale-or-current AND performs every session write (token, user,
+        // caches, web checkout), so a switch can never land between the check and the writes.
+        // Side effects that must not run under the lock come after, and only for a current answer.
         val token = resp.optString("token", "")
         val stale = synchronized(lock) {
-            if (epoch != sessionEpoch) true else {
-                if (token.isNotEmpty()) tokenStore.write(token)
-                false
-            }
-        }
-        if (stale) {
-            SalesLog.info(SalesLog.Category.SDK, "dropped a bundle answered after an account switch")
-            return currentUser ?: user
-        }
-        absorbAnalyticsOnly(resp)
-        // A user now exists: anything queued before it (app_launch fired
-        // ahead of bootstrap, an offline stretch) can go. Fire and forget so
-        // bootstrap latency isn't extended by the flush.
-        if (!outbox.isEmpty) requestFlush()
-        synchronized(lock) {
+            if (epoch != sessionEpoch) return@synchronized true
+            if (token.isNotEmpty()) tokenStore.write(token)
             _currentUser = user
             _configuredProducts = resp.optJSONArray("products")?.let { arr ->
                 (0 until arr.length()).mapNotNull { i ->
@@ -337,8 +326,18 @@ class SalesClient(
                 }.toMap()
             }
             resp.optJSONObject("retention")?.let { _retentionStatus = RetentionStatus.fromJson(it) }
+            absorbWebCheckout(resp)
+            false
         }
-        absorbWebCheckout(resp)
+        if (stale) {
+            SalesLog.info(SalesLog.Category.SDK, "dropped a bundle answered after an account switch")
+            return currentUser ?: user
+        }
+        absorbAnalyticsOnly(resp)
+        // A user now exists: anything queued before it (app_launch fired
+        // ahead of bootstrap, an offline stretch) can go. Fire and forget so
+        // bootstrap latency isn't extended by the flush.
+        if (!outbox.isEmpty) requestFlush()
         SalesLog.debug(
             SalesLog.Category.SDK,
             "absorbed bundle — user=${user.id} products=${configuredProductIds.size} " +
@@ -1892,12 +1891,19 @@ class SalesClient(
             // 403 token_key_mismatch: the user JWT is bound to a previous
             // device key (e.g. after re-attestation) — the session is stale,
             // not the key. Re-mint the JWT against the current key, retry once.
+            // A request sent before an account switch is stale: no re-mint and no retry (the retry
+            // would carry the holder's token and run this call against the holder's account) — the
+            // 403 is thrown below.
             if (resp.status == 403 && err.error == "token_key_mismatch" &&
                 endpoint in assertedEndpoints && attachUserToken && !isAttestRetry
             ) {
-                synchronized(lock) { if (epoch == sessionEpoch) tokenStore.clear() }
-                ensureUser()
-                return request(endpoint, method, body, attachUserToken, isAttestRetry = true)
+                val current = synchronized(lock) {
+                    (epoch == sessionEpoch).also { if (it) tokenStore.clear() }
+                }
+                if (current) {
+                    ensureUser()
+                    return request(endpoint, method, body, attachUserToken, isAttestRetry = true)
+                }
             }
             // 401 → user token is invalid. Wipe it so the next call starts
             // fresh via /users instead of looping on bad credentials. Also drop
