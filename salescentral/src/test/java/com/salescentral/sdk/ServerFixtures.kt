@@ -183,6 +183,43 @@ object ServerFixtures {
         "billingIssueDetectedAt":"$now","gracePeriodExpiresAt":"$graceEnd","status":"grace"}}
     """.trimIndent()
 
+    /**
+     * A FreeKassa row of `currentSubscription`, as `currentSubscription`
+     * (`controllers/purchaseController.js`) assembles it: the row common to
+     * every platform (`id`, `platform: "freekassa"`, `isInTrial` false,
+     * `environment`, `billingIssueDetectedAt`, `isInBillingRetry`, then the
+     * plain `expiresAt` / `gracePeriodExpiresAt`) overridden by the spread of
+     * `subscriptionView` (`utils/freekassaAccessView.js`): `productId`,
+     * `displayName`, `status`, `isAutoRenewing`, `expiresAt`, `nextChargeAt`,
+     * `gracePeriodExpiresAt`, `price { amount, currency }`, `failedAttempts`.
+     * No `trialEndsAt`: an unset Mongo field is dropped by `res.json`. A null
+     * date is an explicit JSON null (`iso(null)`). `status`:
+     *  - `active`: renewing, one failed attempt less than a retry (0), next charge at the period end;
+     *  - `cancelled`: not renewing, access until `expiresAt`, no next charge;
+     *  - `billing_retry`: renewing, 1 failed attempt, a grace end, a billing issue open.
+     */
+    fun currentFreeKassa(now: java.time.Instant, status: String = "billing_retry"): String {
+        val retry = status == "billing_retry"
+        val expires = if (retry) now.minusSeconds(3_600) else now.plusSeconds(10 * 86_400)
+        val grace = if (retry) "\"${now.plusSeconds(2 * 86_400)}\"" else "null"
+        val nextCharge = when (status) {
+            "active" -> "\"$expires\""
+            "billing_retry" -> "\"${now.plusSeconds(86_400)}\""
+            else -> "null"
+        }
+        val issue = if (retry) "\"$now\"" else "null"
+        return """
+            {"ok":true,"subscription":{"id":"7c1b0e52-3a4d-4f0e-9a55-0f3d2a9d6b11","platform":"freekassa",
+            "productId":"goai.web.month","status":"$status","expiresAt":"$expires","isAutoRenewing":${status != "cancelled"},
+            "isInTrial":false,"environment":"Production",
+            "billingIssueDetectedAt":$issue,"gracePeriodExpiresAt":$grace,"isInBillingRetry":${retry},
+            "displayName":"Premium (month)","nextChargeAt":$nextCharge,
+            "price":{"amount":299,"currency":"RUB"},"failedAttempts":${if (retry) 1 else 0}},
+            "premium":{"tier":"pro","expiresAt":${if (retry) grace else "\"$expires\""},"source":"subscription","isTrial":false,"trialEndsAt":null,
+            "billingIssueDetectedAt":$issue,"gracePeriodExpiresAt":$grace,"status":"${if (retry) "grace" else status}"}}
+        """.trimIndent()
+    }
+
     /** See [currentInGrace]: account hold — `billing_retry`, no grace end, no access. */
     fun currentOnHold(now: java.time.Instant): String = """
         {"ok":true,"subscription":{"id":"60ead18a-62ab-4d47-8295-42cb262cdc1b","productId":"goai.sub.weekly","status":"billing_retry",

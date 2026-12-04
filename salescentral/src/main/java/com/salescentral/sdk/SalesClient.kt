@@ -795,6 +795,47 @@ class SalesClient(
     }
 
     // ------------------------------------------------------------------
+    // Web subscription (FreeKassa) — cancel and resume
+    // ------------------------------------------------------------------
+
+    /**
+     * Stop the renewal of the account's FreeKassa subscription. An `active` one becomes `cancelled`
+     * (access until [WebSubscription.expiresAt]); one in `billing_retry` keeps that status with
+     * [WebSubscription.isAutoRenewing] false. `404 no_subscription` when there is none, as
+     * [SalesError.Http]. Session state is untouched; re-read [currentSubscription] for the new state.
+     */
+    suspend fun cancelWebSubscription(): WebSubscription =
+        changeWebSubscription(SalesConfig.Endpoint.WEB_SUBSCRIPTION_CANCEL, "cancelWebSubscription")
+
+    /**
+     * Turn renewal back on: a `cancelled` subscription before its [WebSubscription.expiresAt], or a
+     * `billing_retry` one with auto-renew off before its grace ends, with fewer than 3 failed charges.
+     * `404 no_subscription`, `409 not_resumable` as [SalesError.Http].
+     */
+    suspend fun resumeWebSubscription(): WebSubscription =
+        changeWebSubscription(SalesConfig.Endpoint.WEB_SUBSCRIPTION_RESUME, "resumeWebSubscription")
+
+    private suspend fun changeWebSubscription(endpoint: SalesConfig.Endpoint, operation: String): WebSubscription {
+        guardTransactionsAllowed(operation)
+        val token = when (endpoint) {
+            SalesConfig.Endpoint.WEB_SUBSCRIPTION_CANCEL -> config.tokens.webSubscriptionCancel
+            else -> config.tokens.webSubscriptionResume
+        }
+        if (token.isNullOrEmpty()) {
+            throw SalesError.InvalidState(
+                "$operation token not configured — regenerate SalesCentral.json from the admin's SDK config card",
+            )
+        }
+        if (tokenStore.read() == null) {
+            throw SalesError.InvalidState("no user token — call ensureUser first")
+        }
+        val resp = request(endpoint, method = "POST", body = JSONObject(), attachUserToken = true)
+        val sub = resp.optJSONObject("subscription")
+            ?: throw SalesError.Decoding("$operation response: missing 'subscription'")
+        return WebSubscription.fromJson(sub)
+    }
+
+    // ------------------------------------------------------------------
     // Engagement — analytics outbox
     // ------------------------------------------------------------------
 

@@ -408,7 +408,20 @@ data class SubscriptionDetail(
     val isInBillingRetry: Boolean? = null,
     /** 1.6.3: Google Play only — when a PAUSED subscription resumes. Null unless paused. */
     val autoResumeAt: Instant? = null,
+    /** `"freekassa"`, `"google_play"` or `"apple"`; null against a server from before the web payment. */
+    val platform: String? = null,
+    /** FreeKassa rows only: the product's display name. */
+    val displayName: String? = null,
+    /** FreeKassa rows only: when the next charge is tried. */
+    val nextChargeAt: Instant? = null,
+    /** FreeKassa rows only: what each renewal charges. */
+    val price: WebPrice? = null,
+    /** FreeKassa rows only: failed renewal charges so far (the server gives up at 3). */
+    val failedAttempts: Int? = null,
 ) {
+    /** This subscription is paid on the web (FreeKassa): cancel and resume go through [SalesClient.cancelWebSubscription] / [SalesClient.resumeWebSubscription]. */
+    val isWeb: Boolean get() = platform == PLATFORM_FREEKASSA
+
     /** 1.6.3: the renewal failed and access continues until [gracePeriodExpiresAt] (respects the clock). */
     val isInGracePeriod: Boolean
         get() = status == STATUS_BILLING_RETRY && gracePeriodExpiresAt?.isAfter(Instant.now()) == true
@@ -435,6 +448,7 @@ data class SubscriptionDetail(
     companion object {
         private const val STATUS_BILLING_RETRY = "billing_retry"
         private const val STATUS_EXPIRED = "expired"
+        private const val PLATFORM_FREEKASSA = "freekassa"
 
         internal fun fromJson(o: JSONObject): SubscriptionDetail = SubscriptionDetail(
             id = o.optString("id", ""),
@@ -449,6 +463,11 @@ data class SubscriptionDetail(
             gracePeriodExpiresAt = JsonUtil.optDate(o, "gracePeriodExpiresAt"),
             isInBillingRetry = JsonUtil.optBool(o, "isInBillingRetry"),
             autoResumeAt = JsonUtil.optDate(o, "autoResumeAt"),
+            platform = JsonUtil.optString(o, "platform"),
+            displayName = JsonUtil.optString(o, "displayName"),
+            nextChargeAt = JsonUtil.optDate(o, "nextChargeAt"),
+            price = o.optJSONObject("price")?.let { WebPrice.fromJson(it) },
+            failedAttempts = JsonUtil.optInt(o, "failedAttempts"),
         )
     }
 }
@@ -585,7 +604,48 @@ data class RestoreResult(
 }
 
 /** A web price: [amount] exactly as the server's JSON number was written, in ISO [currency]. */
-data class WebPrice(val amount: BigDecimal, val currency: String)
+data class WebPrice(val amount: BigDecimal, val currency: String) {
+    companion object {
+        /** Null without a numeric `amount`; the currency defaults to RUB like [WebProduct]'s. */
+        internal fun fromJson(o: JSONObject): WebPrice? {
+            val amount = (o.opt("amount") as? Number)?.let { runCatching { BigDecimal(it.toString()) }.getOrNull() }
+                ?: return null
+            return WebPrice(amount, JsonUtil.optString(o, "currency") ?: "RUB")
+        }
+    }
+}
+
+/**
+ * The caller's FreeKassa subscription after [SalesClient.cancelWebSubscription] or
+ * [SalesClient.resumeWebSubscription]: the server's answer, passed through unchanged. Cancelling an
+ * `active` subscription gives `cancelled` with [isAutoRenewing] false; cancelling a `billing_retry`
+ * one keeps that status and only stops the renewal.
+ */
+data class WebSubscription(
+    val productId: String,
+    val displayName: String,
+    val status: String,
+    val isAutoRenewing: Boolean,
+    val expiresAt: Instant?,
+    val nextChargeAt: Instant?,
+    val gracePeriodExpiresAt: Instant?,
+    val price: WebPrice?,
+    val failedAttempts: Int,
+) {
+    companion object {
+        internal fun fromJson(o: JSONObject): WebSubscription = WebSubscription(
+            productId = o.optString("productId", ""),
+            displayName = JsonUtil.optString(o, "displayName") ?: o.optString("productId", ""),
+            status = o.optString("status", ""),
+            isAutoRenewing = JsonUtil.optBool(o, "isAutoRenewing") ?: false,
+            expiresAt = JsonUtil.optDate(o, "expiresAt"),
+            nextChargeAt = JsonUtil.optDate(o, "nextChargeAt"),
+            gracePeriodExpiresAt = JsonUtil.optDate(o, "gracePeriodExpiresAt"),
+            price = o.optJSONObject("price")?.let { WebPrice.fromJson(it) },
+            failedAttempts = JsonUtil.optInt(o, "failedAttempts") ?: 0,
+        )
+    }
+}
 
 /**
  * A product sold on the web (FreeKassa), from the bootstrap's `webCheckout`.

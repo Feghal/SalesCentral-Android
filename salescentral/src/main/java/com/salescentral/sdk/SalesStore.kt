@@ -330,6 +330,20 @@ class SalesStore(val client: SalesClient) {
         return result
     }
 
+    /** See [SalesClient.cancelWebSubscription]; then [subscription] is re-read. */
+    suspend fun cancelWebSubscription(): WebSubscription {
+        val result = client.cancelWebSubscription()
+        refreshSubscription()
+        return result
+    }
+
+    /** See [SalesClient.resumeWebSubscription]; then [subscription] is re-read. */
+    suspend fun resumeWebSubscription(): WebSubscription {
+        val result = client.resumeWebSubscription()
+        refreshSubscription()
+        return result
+    }
+
     /** Set a single user property. See [SalesClient.setUserProperty]. */
     suspend fun setUserProperty(key: String, value: SalesPropertyValue?) {
         try {

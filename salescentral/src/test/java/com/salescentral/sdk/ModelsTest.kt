@@ -153,6 +153,50 @@ class ModelsTest {
     private fun current(json: String) = CurrentSubscriptionResponse.fromJson(JSONObject(json))
 
     @Test
+    fun `a FreeKassa row parses the web fields`() {
+        val s = current(ServerFixtures.currentFreeKassa(now, "billing_retry")).subscription!!
+        assertEquals("freekassa", s.platform)
+        assertTrue(s.isWeb)
+        assertEquals("goai.web.month", s.productId)
+        assertEquals("Premium (month)", s.displayName)
+        assertEquals("billing_retry", s.status)
+        assertTrue(s.isAutoRenewing)
+        assertEquals(now.minusSeconds(3_600), s.expiresAt)
+        assertEquals(now.plusSeconds(86_400), s.nextChargeAt)
+        assertEquals(now.plusSeconds(2 * 86_400), s.gracePeriodExpiresAt)
+        assertEquals(WebPrice(java.math.BigDecimal("299"), "RUB"), s.price)
+        assertEquals(1, s.failedAttempts)
+        assertTrue(s.isInGracePeriod)
+    }
+
+    @Test
+    fun `a cancelled FreeKassa row has no next charge and no grace`() {
+        val s = current(ServerFixtures.currentFreeKassa(now, "cancelled")).subscription!!
+        assertTrue(s.isWeb)
+        assertFalse(s.isAutoRenewing)
+        assertNull(s.nextChargeAt)
+        assertNull(s.gracePeriodExpiresAt)
+        assertEquals(0, s.failedAttempts)
+        assertFalse(s.isInGracePeriod)
+    }
+
+    @Test
+    fun `a Play row is not web, and a row from an older server has no platform`() {
+        val play = current(ServerFixtures.currentInGrace(now).replace("\"productId\"", "\"platform\":\"google_play\",\"productId\"")).subscription!!
+        assertEquals("google_play", play.platform)
+        assertFalse(play.isWeb)
+        assertNull(play.price)
+        assertNull(play.displayName)
+        assertNull(play.failedAttempts)
+
+        val old = current(ServerFixtures.currentInGrace(now)).subscription!!
+        assertNull(old.platform)
+        assertFalse(old.isWeb)
+        assertTrue(old.isInGracePeriod)
+        assertFalse(old.isOnHold)
+    }
+
+    @Test
     fun `a subscription in its grace period says so`() {
         val r = current(ServerFixtures.currentInGrace(now))
         val s = r.subscription!!
