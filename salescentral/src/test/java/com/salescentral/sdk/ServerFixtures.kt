@@ -195,7 +195,8 @@ object ServerFixtures {
      * No `trialEndsAt`: an unset Mongo field is dropped by `res.json`. A null
      * date is an explicit JSON null (`iso(null)`). `status`:
      *  - `active`: renewing, one failed attempt less than a retry (0), next charge at the period end;
-     *  - `cancelled`: not renewing, access until `expiresAt`, no next charge;
+     *  - `cancelled`: not renewing, access until `expiresAt`; `nextChargeAt` is still the period end, because
+     *    cancelling writes only `status` and `isAutoRenewing` (`cancelSet`) and never clears it;
      *  - `billing_retry`: renewing, 1 failed attempt, a grace end, a billing issue open.
      */
     fun currentFreeKassa(now: java.time.Instant, status: String = "billing_retry"): String {
@@ -203,7 +204,7 @@ object ServerFixtures {
         val expires = if (retry) now.minusSeconds(3_600) else now.plusSeconds(10 * 86_400)
         val grace = if (retry) "\"${now.plusSeconds(2 * 86_400)}\"" else "null"
         val nextCharge = when (status) {
-            "active" -> "\"$expires\""
+            "active", "cancelled" -> "\"$expires\""
             "billing_retry" -> "\"${now.plusSeconds(86_400)}\""
             else -> "null"
         }

@@ -21,7 +21,7 @@ class WebSubscriptionTest {
 
     private fun answer(status: String, autoRenewing: Boolean, failed: Int = 0, grace: String? = null) = """
         {"ok":true,"subscription":{"productId":"goai.web.month","displayName":"Premium (month)","status":"$status",
-        "isAutoRenewing":$autoRenewing,"expiresAt":"${now.plusSeconds(86_400)}","nextChargeAt":null,
+        "isAutoRenewing":$autoRenewing,"expiresAt":"${now.plusSeconds(86_400)}","nextChargeAt":"${now.plusSeconds(86_400)}",
         "gracePeriodExpiresAt":${grace?.let { "\"$it\"" }},"price":{"amount":299,"currency":"RUB"},"failedAttempts":$failed}}
     """.trimIndent()
 
@@ -51,7 +51,7 @@ class WebSubscriptionTest {
         assertEquals("goai.web.month", sub.productId)
         assertEquals("Premium (month)", sub.displayName)
         assertEquals(now.plusSeconds(86_400), sub.expiresAt)
-        assertNull(sub.nextChargeAt)
+        assertEquals("not cleared by the cancel", now.plusSeconds(86_400), sub.nextChargeAt)
         assertEquals(WebPrice(java.math.BigDecimal("299"), "RUB"), sub.price)
         assertEquals(0, sub.failedAttempts)
     }

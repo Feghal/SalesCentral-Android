@@ -412,7 +412,10 @@ data class SubscriptionDetail(
     val platform: String? = null,
     /** FreeKassa rows only: the product's display name. */
     val displayName: String? = null,
-    /** FreeKassa rows only: when the next charge is tried. */
+    /**
+     * FreeKassa rows only: when the next charge is tried. Cancelling does not clear it (it stays
+     * the period end), so hide it when [isAutoRenewing] is false.
+     */
     val nextChargeAt: Instant? = null,
     /** FreeKassa rows only: what each renewal charges. */
     val price: WebPrice? = null,
@@ -619,7 +622,8 @@ data class WebPrice(val amount: BigDecimal, val currency: String) {
  * The caller's FreeKassa subscription after [SalesClient.cancelWebSubscription] or
  * [SalesClient.resumeWebSubscription]: the server's answer, passed through unchanged. Cancelling an
  * `active` subscription gives `cancelled` with [isAutoRenewing] false; cancelling a `billing_retry`
- * one keeps that status and only stops the renewal.
+ * one keeps that status and only stops the renewal. Neither clears [nextChargeAt]: it still names
+ * the charge that will no longer happen, so callers must hide it when [isAutoRenewing] is false.
  */
 data class WebSubscription(
     val productId: String,

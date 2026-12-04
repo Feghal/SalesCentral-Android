@@ -170,11 +170,11 @@ class ModelsTest {
     }
 
     @Test
-    fun `a cancelled FreeKassa row has no next charge and no grace`() {
+    fun `a cancelled FreeKassa row keeps its next charge, which cancelling never clears`() {
         val s = current(ServerFixtures.currentFreeKassa(now, "cancelled")).subscription!!
         assertTrue(s.isWeb)
         assertFalse(s.isAutoRenewing)
-        assertNull(s.nextChargeAt)
+        assertEquals("the period end, though nothing will be charged", s.expiresAt, s.nextChargeAt)
         assertNull(s.gracePeriodExpiresAt)
         assertEquals(0, s.failedAttempts)
         assertFalse(s.isInGracePeriod)
