@@ -329,6 +329,13 @@ enum class PromoRejectReason(internal val wire: String) {
 }
 
 /**
+ * The answer of [SalesClient.linkAccount]. [switched] is true when the phone adopted the account
+ * holder's session; [user] is that holder (or the phone's own user when not switched). The session
+ * token the server returns is adopted inside the SDK and never exposed here.
+ */
+data class LinkAccountResult(val switched: Boolean, val user: SalesUser)
+
+/**
  * 1.7.0: the answer of [SalesClient.redeemPromoCode]. Every business outcome is a value here; only
  * transport / server failures throw ([SalesError]).
  */

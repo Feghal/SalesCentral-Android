@@ -716,6 +716,59 @@ class SalesClient(
     }
 
     // ------------------------------------------------------------------
+    // Account link
+    // ------------------------------------------------------------------
+
+    /** Whether the config carries the `linkAccount` token. */
+    val isAccountLinkAvailable: Boolean get() = !config.tokens.linkAccount.isNullOrEmpty()
+
+    /**
+     * Link the phone's Firebase account (by its ID token) so FreeKassa purchases made on the web
+     * for the whole account reach the phone. When the server answers `switched: true` with a
+     * `token`, the phone adopts the account holder's session: the token is stored, the user
+     * replaced, and one bundle refresh brings the holder's products, paywalls and web checkout.
+     * A failure of that refresh is logged; the switch stands.
+     *
+     * Errors surface as [SalesError.Http] with the server's code (`invalid_firebase_token` 401,
+     * `not_android` 403, `sandbox_mismatch` 409, `not_configured` 503, ...) and never wipe the
+     * session. The returned result never carries the JWT; neither does a log line.
+     */
+    suspend fun linkAccount(firebaseIdToken: String): LinkAccountResult {
+        if (config.tokens.linkAccount.isNullOrEmpty()) {
+            throw SalesError.InvalidState(
+                "linkAccount token not configured — regenerate SalesCentral.json from the admin's SDK config card",
+            )
+        }
+        if (tokenStore.read() == null) {
+            throw SalesError.InvalidState("no user token — call ensureUser first")
+        }
+        val resp = request(
+            SalesConfig.Endpoint.LINK_ACCOUNT,
+            method = "POST",
+            body = JSONObject().put("firebaseIdToken", firebaseIdToken),
+            attachUserToken = true,
+        )
+        val switched = resp.optBoolean("switched", false)
+        val user = resp.optJSONObject("user")?.let { SalesUser.fromJson(it) }
+            ?: throw SalesError.Decoding("linkAccount response: missing 'user'")
+        if (switched) {
+            val token = resp.optString("token", "")
+            if (token.isEmpty()) throw SalesError.Decoding("linkAccount response: switched without 'token'")
+            tokenStore.write(token)
+            synchronized(lock) { _currentUser = user }
+            SalesLog.info(SalesLog.Category.SDK, "linkAccount — switched to the account holder's session (user=${user.id})")
+            try {
+                ensureUser()
+            } catch (e: Exception) {
+                SalesLog.warn(SalesLog.Category.SDK, "linkAccount — bundle refresh after the switch failed: ${e.message}")
+            }
+        } else {
+            SalesLog.info(SalesLog.Category.SDK, "linkAccount — linked, session unchanged")
+        }
+        return LinkAccountResult(switched = switched, user = if (switched) currentUser ?: user else user)
+    }
+
+    // ------------------------------------------------------------------
     // Engagement — analytics outbox
     // ------------------------------------------------------------------
 
@@ -1138,7 +1191,19 @@ class SalesClient(
         SalesConfig.Endpoint.SPEND_CREDITS,
         SalesConfig.Endpoint.CLAIM_REWARD,
         SalesConfig.Endpoint.REDEEM_PROMO_CODE,
+        SalesConfig.Endpoint.LINK_ACCOUNT,
+        SalesConfig.Endpoint.WEB_SUBSCRIPTION_CANCEL,
+        SalesConfig.Endpoint.WEB_SUBSCRIPTION_RESUME,
     )
+
+    /**
+     * 401 codes that are about the request's own credential, not the user session — they must not
+     * wipe the token. Not part of [attestErrorCodes], which also drives `isIntegrityRefusal`.
+     * `invalid_firebase_token` (linkAccount): an ID token that expired in flight or a skewed
+     * clock; wiping would make the tokenless re-mint resolve the install's clientId to the
+     * phone's original user and drop a holder the phone had switched to.
+     */
+    private val sessionKeepingErrorCodes = setOf("invalid_firebase_token")
 
     /**
      * 401 codes that mean "your attest proof was bad", NOT "your user token
@@ -1813,7 +1878,7 @@ class SalesClient(
             // invalidated. We keep the clientId so the next ensureUser()
             // de-dupes back to the SAME guest rather than minting a new one —
             // a 401 is an expired session, not an identity reset.
-            if (resp.status == 401 && err.error !in attestErrorCodes) {
+            if (resp.status == 401 && err.error !in attestErrorCodes && err.error !in sessionKeepingErrorCodes) {
                 tokenStore.clear()
                 synchronized(lock) {
                     _currentUser = null

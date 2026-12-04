@@ -72,6 +72,28 @@ class SalesConfigTest {
     }
 
     @Test
+    fun `the account-link and web-subscription tokens are optional`() {
+        val without = SalesConfig.parse(full).tokens
+        assertNull(without.linkAccount)
+        assertNull(without.webSubscriptionCancel)
+        assertNull(without.webSubscriptionResume)
+
+        val withAll = full.replace(
+            "\"claimReward\": \"444444444444\"",
+            "\"claimReward\": \"444444444444\",\n            \"linkAccount\": \"777777777777\"," +
+                "\n            \"webSubscriptionCancel\": \"888888888888\"," +
+                "\n            \"webSubscriptionResume\": \"999999999999\"",
+        )
+        val config = SalesConfig.parse(withAll)
+        assertEquals("777777777777", config.tokens.linkAccount)
+        assertEquals("888888888888", config.tokens.webSubscriptionCancel)
+        assertEquals("999999999999", config.tokens.webSubscriptionResume)
+        assertEquals("https://sales-central.org/777777777777", config.urlFor(SalesConfig.Endpoint.LINK_ACCOUNT))
+        assertEquals("https://sales-central.org/888888888888", config.urlFor(SalesConfig.Endpoint.WEB_SUBSCRIPTION_CANCEL))
+        assertEquals("https://sales-central.org/999999999999", config.urlFor(SalesConfig.Endpoint.WEB_SUBSCRIPTION_RESUME))
+    }
+
+    @Test
     fun `missing required keys throw with the key name`() {
         val noApiKey = full.replace("\"apiKey\": \"csk_test\",", "")
         val e1 = assertThrows(IllegalStateException::class.java) { SalesConfig.parse(noApiKey) }

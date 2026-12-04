@@ -66,6 +66,9 @@ class SalesConfig(
             Endpoint.RECORD_EVENT -> tokens.recordEvent
             Endpoint.ATTEST_CHALLENGE -> tokens.attestChallenge
             Endpoint.ATTEST_KEY -> tokens.attestKey
+            Endpoint.LINK_ACCOUNT -> tokens.linkAccount ?: "" // guarded in SalesClient.linkAccount()
+            Endpoint.WEB_SUBSCRIPTION_CANCEL -> tokens.webSubscriptionCancel ?: ""
+            Endpoint.WEB_SUBSCRIPTION_RESUME -> tokens.webSubscriptionResume ?: ""
         }
         return "${baseUrl.trimEnd('/')}/$token"
     }
@@ -86,6 +89,9 @@ class SalesConfig(
         RECORD_EVENT,
         ATTEST_CHALLENGE,
         ATTEST_KEY,
+        LINK_ACCOUNT,
+        WEB_SUBSCRIPTION_CANCEL,
+        WEB_SUBSCRIPTION_RESUME,
     }
 
     /**
@@ -113,6 +119,16 @@ class SalesConfig(
          * Regenerate SalesCentral.json from the admin's SDK config card to pick it up.
          */
         val redeemPromoCode: String? = null,
+        /**
+         * Optional — configs generated before FreeKassa web checkout don't have it. Links the
+         * phone's Firebase account so web purchases reach the phone. Regenerate SalesCentral.json
+         * from the admin's SDK config card to pick it up.
+         */
+        val linkAccount: String? = null,
+        /** Optional — cancels a FreeKassa auto-renewing web subscription. Same regeneration note. */
+        val webSubscriptionCancel: String? = null,
+        /** Optional — resumes a cancelled FreeKassa web subscription. Same regeneration note. */
+        val webSubscriptionResume: String? = null,
     )
 
     companion object {
@@ -202,6 +218,11 @@ class SalesConfig(
                     // Optional — configs from before 1.7.0 predate promo codes. Calling
                     // redeemPromoCode() without it throws a descriptive InvalidState.
                     redeemPromoCode = t.optString("redeemPromoCode", "").ifEmpty { null },
+                    // Optional — configs from before FreeKassa web checkout. The calls using
+                    // them throw a descriptive InvalidState when absent.
+                    linkAccount = t.optString("linkAccount", "").ifEmpty { null },
+                    webSubscriptionCancel = t.optString("webSubscriptionCancel", "").ifEmpty { null },
+                    webSubscriptionResume = t.optString("webSubscriptionResume", "").ifEmpty { null },
                 ),
                 playIntegrity = raw.optBoolean("playIntegrity", false),
             )

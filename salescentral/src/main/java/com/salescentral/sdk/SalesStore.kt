@@ -314,6 +314,22 @@ class SalesStore(val client: SalesClient) {
         return result
     }
 
+    /**
+     * See [SalesClient.linkAccount]. When the phone switched to the account holder's session,
+     * [user], [products] and [retention] mirror the refreshed client and the subscription is
+     * re-read.
+     */
+    suspend fun linkAccount(firebaseIdToken: String): LinkAccountResult {
+        val result = client.linkAccount(firebaseIdToken)
+        if (result.switched) {
+            _user.value = client.currentUser ?: result.user
+            _products.value = client.configuredProducts
+            _retention.value = client.retentionStatus
+            refreshSubscription()
+        }
+        return result
+    }
+
     /** Set a single user property. See [SalesClient.setUserProperty]. */
     suspend fun setUserProperty(key: String, value: SalesPropertyValue?) {
         try {
