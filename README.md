@@ -168,7 +168,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.8.1")
+    implementation("com.github.Feghal:SalesCentral-Android:1.9.0")
 }
 ```
 
@@ -207,7 +207,10 @@ admin's App Detail → SDK config card:
     "recordSession": "YYYYYYYYYYYY",
     "recordEvent": "YYYYYYYYYYYY",
     "attestChallenge": "YYYYYYYYYYYY",
-    "attestKey": "YYYYYYYYYYYY"
+    "attestKey": "YYYYYYYYYYYY",
+    "linkAccount": "YYYYYYYYYYYY",
+    "webSubscriptionCancel": "YYYYYYYYYYYY",
+    "webSubscriptionResume": "YYYYYYYYYYYY"
   }
 }
 ```
@@ -387,6 +390,37 @@ for (effect in SalesCentral.store.effects(product.productId)) {
     }
 }
 ```
+
+## Web checkout (FreeKassa)
+
+For users Google Play cannot bill (a Russian Play account, say) the server offers
+web payment instead. Nothing here touches the Play paths. Since 1.9.0 the three
+tokens `linkAccount`, `webSubscriptionCancel` and `webSubscriptionResume` are
+part of the config the admin generates (regenerate `SalesCentral.json`); they are
+optional, and a call without its token fails without affecting anything else.
+
+```kotlin
+// What this user may buy on the web (empty when nothing is offered).
+val web: List<WebProduct> = SalesCentral.loadWebProducts()
+web.forEach { println("${it.displayName} ${it.price.amount} ${it.price.currency}") }
+
+// Tie the phone to the account holder after sign-in (a fresh Firebase ID token).
+// switched == true: the SDK adopted the holder's session and refreshed the store.
+val link = SalesCentral.store.linkAccount(firebaseIdToken)
+
+// A FreeKassa subscription shows up in currentSubscription (SubscriptionDetail.isWeb).
+val sub = SalesCentral.shared.currentSubscription()
+// Stop or restart the renewal; both return the server's WebSubscription.
+val cancelled = SalesCentral.store.cancelWebSubscription()
+val resumed = SalesCentral.store.resumeWebSubscription()
+```
+
+Notes: `WebPrice.amount` is a `BigDecimal` with an ISO `currency`. After a cancel,
+`WebSubscription.nextChargeAt` still names the charge that will no longer happen,
+so hide it when `isAutoRenewing` is false. `linkAccount` answering
+`401 invalid_firebase_token` fails the call and keeps the session; retry with a
+refreshed token. The SDK also reports the Play account's and the SIM's country in
+the user context, which is how the server decides who is offered web payment.
 
 ## Calling from anywhere
 
@@ -651,7 +685,7 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (304)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (349)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 

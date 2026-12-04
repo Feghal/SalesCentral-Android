@@ -4,6 +4,37 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.9.0] - 2026-12-05
+
+Web checkout (FreeKassa) for phones Google Play cannot bill, plus linking the phone to an account. Additive and
+source-compatible with 1.8.1; needs a server with the FreeKassa routes for the new calls.
+
+### Added
+- **Billing countries in the user context.** The Play account's country (`playCountry`, asked of Play with a 3 s
+  wait; if Play answers later, the user context is refreshed, and the last answer Play gave this device is reused when
+  it cannot say) and the SIM's (`simCountry`) are sent to the server, which decides who is offered web payment.
+- **`webCheckout` as `WebCheckout` / `WebProduct` / `WebPrice`**, and **`SalesCentral.loadWebProducts()`**: the web
+  products this user is offered (empty when none), prices as exact `BigDecimal` with an ISO currency.
+- **`linkAccount(firebaseIdToken)`** on `SalesClient` and `SalesStore` -> `LinkAccountResult(switched, user)`: ties
+  the phone to the account holder. When the server answers `switched`, the SDK adopts the holder's session (user,
+  products, retention, subscription are refreshed); a session epoch keeps a request that was in flight before the
+  switch from undoing it.
+- **FreeKassa rows in `currentSubscription`**: `SubscriptionDetail.platform`, `isWeb`, `displayName`, `status`,
+  `isAutoRenewing`, `nextChargeAt`, `price` (`WebPrice`) and `failedAttempts` for a `freekassa` row.
+- **`cancelWebSubscription()` / `resumeWebSubscription()`** -> `WebSubscription`, on `SalesClient` and `SalesStore`
+  (the store re-reads the subscription afterwards).
+- **Three optional config tokens**: `linkAccount`, `webSubscriptionCancel`, `webSubscriptionResume` in
+  `SalesCentral.json`'s `tokens`. Without one, its call fails; nothing else is affected. Regenerate the config from the admin.
+
+### Changed
+- **`401 invalid_firebase_token` from `linkAccount` keeps the session.** Before, every non-attest `401` wiped the
+  token, and the tokenless re-mint resolved the install to the phone's original user, silently dropping a holder the
+  phone had switched to. The call fails and the caller can retry with a fresh token.
+
+### Unchanged
+- Every Google Play path: products, purchases, restore, acknowledgement, retries, Play Integrity.
+- Apps that never call the new methods behave as on 1.8.1.
+
 ## [1.8.1] - 2026-12-03
 
 The server now hears why a phone cannot attest. Source-compatible with 1.8.0; nothing changes for the app.

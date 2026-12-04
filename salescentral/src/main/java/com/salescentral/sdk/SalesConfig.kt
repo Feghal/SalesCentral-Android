@@ -232,5 +232,5 @@ class SalesConfig(
 
 /** SDK constants. Updated when the package is released. */
 object SDKMetadata {
-    const val version = "1.8.1"
+    const val version = "1.9.0"
 }
