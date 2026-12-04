@@ -7,6 +7,7 @@ import com.android.billingclient.api.AlternativeBillingOnlyAvailabilityListener
 import com.android.billingclient.api.AlternativeBillingOnlyInformationDialogListener
 import com.android.billingclient.api.AlternativeBillingOnlyReportingDetailsListener
 import com.android.billingclient.api.BillingChoiceInfoResponseListener
+import com.android.billingclient.api.BillingConfig
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClient.BillingResponseCode
 import com.android.billingclient.api.BillingClientStateListener
@@ -94,7 +95,16 @@ class BillingClientPlayStoreTest {
         override fun createBillingProgramReportingDetailsAsync(params: BillingProgramReportingDetailsParams, listener: BillingProgramReportingDetailsListener) = unused()
         override fun createExternalOfferReportingDetailsAsync(listener: ExternalOfferReportingDetailsListener) = unused()
         override fun getBillingChoiceInfoAsync(params: GetBillingChoiceInfoParams, listener: BillingChoiceInfoResponseListener) = unused()
-        override fun getBillingConfigAsync(params: GetBillingConfigParams, listener: BillingConfigResponseListener) = unused()
+        var configCode = BillingResponseCode.OK
+        var configCountry: String? = null
+        override fun getBillingConfigAsync(params: GetBillingConfigParams, listener: BillingConfigResponseListener) {
+            val config = configCountry?.let {
+                val ctor = BillingConfig::class.java.getDeclaredConstructor(String::class.java)
+                ctor.isAccessible = true
+                ctor.newInstance("""{"countryCode":"$it"}""")
+            }
+            listener.onBillingConfigResponse(FakePlayStore.result(configCode), config)
+        }
         override fun isAlternativeBillingOnlyAvailableAsync(listener: AlternativeBillingOnlyAvailabilityListener) = unused()
         override fun isBillingProgramAvailableAsync(program: Int, listener: BillingProgramAvailabilityListener) = unused()
         override fun isExternalOfferAvailableAsync(listener: ExternalOfferAvailabilityListener) = unused()
@@ -172,5 +182,21 @@ class BillingClientPlayStoreTest {
         assertEquals(BillingResponseCode.SERVICE_UNAVAILABLE, playStore.acknowledge("tok-1").responseCode)
         assertEquals(BillingResponseCode.ITEM_NOT_OWNED, playStore.consume("tok-2").responseCode)
         assertEquals(listOf("acknowledge:tok-1", "consume:tok-2"), fake.finished)
+    }
+
+    @Test
+    fun `queryBillingCountry passes Play's answer through`() = runTest {
+        val fake = FakeBillingClient().apply { configCountry = "US" }
+        val playStore = store(fake)
+
+        val ok = playStore.queryBillingCountry()
+        assertEquals(BillingResponseCode.OK, ok.billingResult.responseCode)
+        assertEquals("US", ok.countryCode)
+
+        fake.configCode = BillingResponseCode.BILLING_UNAVAILABLE
+        fake.configCountry = null
+        val failed = playStore.queryBillingCountry()
+        assertEquals(BillingResponseCode.BILLING_UNAVAILABLE, failed.billingResult.responseCode)
+        assertEquals(null, failed.countryCode)
     }
 }

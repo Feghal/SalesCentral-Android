@@ -64,6 +64,16 @@ internal class FakePlayStore : PlayStore {
     /** What Play's catalog holds (see [productDetails]); a query returns the ones it asked for, by type. */
     val catalog: MutableList<ProductDetails> = mutableListOf()
 
+    /** Play's billing-config answer: response code and country (null = no config). */
+    var billingCountryCode: Int = BillingClient.BillingResponseCode.OK
+    var billingCountry: String? = null
+
+    /** The country query never answers while true. */
+    var hangBillingCountry = false
+
+    /** Completes a hung country query (the late answer). */
+    val lateBillingCountry = kotlinx.coroutines.CompletableDeferred<String?>()
+
     /** Every sheet opened, as `productId|offerToken|accountId`. */
     val launches: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
@@ -102,6 +112,12 @@ internal class FakePlayStore : PlayStore {
         calls += "launch:${product.productId}"
         launches += "${product.productId}|$offerToken|$obfuscatedAccountId"
         return onLaunch(product)
+    }
+
+    override suspend fun queryBillingCountry(): BillingCountryResult {
+        calls += "queryBillingCountry"
+        if (hangBillingCountry) return BillingCountryResult(result(BillingClient.BillingResponseCode.OK), lateBillingCountry.await())
+        return BillingCountryResult(result(billingCountryCode), if (billingCountryCode == BillingClient.BillingResponseCode.OK) billingCountry else null)
     }
 
     override suspend fun acknowledge(purchaseToken: String): BillingResult {

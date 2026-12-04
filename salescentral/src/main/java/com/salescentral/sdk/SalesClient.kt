@@ -177,8 +177,33 @@ class SalesClient(
     // User lifecycle
     // ------------------------------------------------------------------
 
+    /**
+     * The country of the user's Play account (upper-case ISO alpha-2), set by
+     * [PlayBillingConnector.playCountry]; sent as `billing.playCountry`.
+     */
+    @Volatile
+    internal var playCountry: String? = null
+        set(value) {
+            field = isoCountry(value)
+        }
+
+    /** The SIM's country (`TelephonyManager.simCountryIso`); null on any failure or without a context. */
+    internal var simCountryProvider: () -> String? = {
+        try {
+            val tm = androidContext?.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+            tm?.simCountryIso
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun billingContext(): BillingContext? {
+        val billing = BillingContext(playCountry, isoCountry(try { simCountryProvider() } catch (_: Exception) { null }))
+        return billing.takeIf { it.hasAny() }
+    }
+
     private fun defaultUserContext(): UserContext =
-        androidContext?.let { UserContext.current(it) } ?: UserContext()
+        (androidContext?.let { UserContext.current(it) } ?: UserContext()).also { it.billing = billingContext() }
 
     /**
      * "Ensure I have a user." On first launch this creates a guest user
@@ -370,6 +395,7 @@ class SalesClient(
             context.network?.let { put("network", it.toJson()) }
             context.marketing?.let { put("marketing", it.toJson()) }
             context.consent?.let { put("consent", it.toJson()) }
+            context.billing?.takeIf { it.hasAny() }?.let { put("billing", it.toJson()) }
         }
         val respJson = request(
             SalesConfig.Endpoint.RESTORE_USER,

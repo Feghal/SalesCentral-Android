@@ -63,6 +63,13 @@ object SalesCentral {
     private var _reconnectMonitor: NetworkMonitor? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** The Play country the bootstrap's user context carried (null = none). */
+    @Volatile
+    private var bootstrapPlayCountry: String? = null
+
+    /** How long start() waits for Play to name the account's country. */
+    private const val PLAY_COUNTRY_WAIT_MS = 3_000L
     private val configLock = Any()
 
     /**
@@ -107,6 +114,13 @@ object SalesCentral {
             }
             SalesLog.info(SalesLog.Category.SDK, "start() — bootstrapping…")
             val store = _store!!
+            // Tell the server where this user pays from (Play account country,
+            // the last one remembered when Play is slow or cannot say).
+            if (!shared.analyticsOnly) {
+                val playCountry = _billing?.playCountry(PLAY_COUNTRY_WAIT_MS)
+                _client?.playCountry = playCountry
+                bootstrapPlayCountry = playCountry
+            }
             // Single-flight: concurrent start()/loadProducts triggers share ONE
             // attempt (no duplicate user creation), and a failed attempt leaves
             // the store un-bootstrapped so we can retry.
@@ -208,6 +222,13 @@ object SalesCentral {
             client.receiptsProvider = { billing.queryCurrentReceipts() }
             val store = SalesStore(client)
             billing.onObservedPurchaseApplied = { store.refreshSubscription() }
+            // Play answered after start() stopped waiting: send the context again, once.
+            billing.onPlayCountry = { country ->
+                if (country != bootstrapPlayCountry) {
+                    bootstrapPlayCountry = country
+                    scope.launch { store.refreshConfig() }
+                }
+            }
             // Every return to the foreground re-sweeps Play's purchases: ones
             // that completed while the app was away, and retries that are due.
             store.foregroundHook = { billing.onForeground() }

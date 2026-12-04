@@ -25,6 +25,8 @@ data class UserContext(
     var marketing: MarketingContext? = null,
     var consent: ConsentContext? = null,
     var push: PushContext? = null,
+    /** Play account and SIM countries; filled by the SDK, sent so the server can tell where the user pays from. */
+    var billing: BillingContext? = null,
     var metadata: Map<String, Any?>? = null,
 ) {
     /**
@@ -51,6 +53,7 @@ data class UserContext(
         other.marketing?.let { marketing = it }
         other.consent?.let { consent = it }
         other.push?.let { push = it }
+        other.billing?.let { billing = it }
         other.metadata?.let { metadata = it }
     }
 
@@ -62,6 +65,7 @@ data class UserContext(
         marketing?.let { put("marketing", it.toJson()) }
         consent?.let { put("consent", it.toJson()) }
         push?.let { put("push", it.toJson()) }
+        billing?.takeIf { it.hasAny() }?.let { put("billing", it.toJson()) }
         metadata?.let { put("metadata", JsonUtil.toJsonValue(it)) }
         clientId?.let { put("clientId", it) }
     }
@@ -110,6 +114,27 @@ data class PushContext(
         platform?.let { put("platform", it) }
     }
 }
+
+/**
+ * Where the user pays from: the country of their Google Play account and of
+ * their SIM, upper-case ISO 3166-1 alpha-2. The server decides from these
+ * whether to offer paying on the web (never from the IP).
+ */
+data class BillingContext(
+    var playCountry: String? = null,
+    var simCountry: String? = null,
+) {
+    internal fun hasAny(): Boolean = playCountry != null || simCountry != null
+
+    internal fun toJson(): JSONObject = JSONObject().apply {
+        playCountry?.let { put("playCountry", it) }
+        simCountry?.let { put("simCountry", it) }
+    }
+}
+
+/** [raw] as an upper-case ISO alpha-2 code, or null when it is not one. */
+internal fun isoCountry(raw: String?): String? =
+    raw?.trim()?.uppercase(Locale.ROOT)?.takeIf { Regex("^[A-Z]{2}$").matches(it) }
 
 data class DeviceContext(
     var model: String? = null,

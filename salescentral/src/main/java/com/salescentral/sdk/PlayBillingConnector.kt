@@ -12,8 +12,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -161,6 +163,74 @@ class PlayBillingConnector internal constructor(
      */
     internal fun onForeground() {
         requestSweep("foreground")
+    }
+
+    /**
+     * Called with Play's country when it answers AFTER [playCountry] gave up
+     * waiting: the user context the bootstrap sent lacked it.
+     */
+    @Volatile
+    internal var onPlayCountry: ((String) -> Unit)? = null
+
+    @Volatile
+    private var playCountryAnswer: String? = null
+    private val playCountryLock = Any()
+    private var playCountryLookup: Deferred<String?>? = null
+
+    @Volatile
+    private var playCountryWaitOver = false
+
+    /**
+     * The country of the user's Play account, upper-case ISO alpha-2: Play's
+     * answer, waiting at most [waitMs] for it; failing that, the last country
+     * Play gave this device ([SalesClient.deviceLocal]), or null. Never throws.
+     * Play's answer is written to the device and to [SalesClient.playCountry];
+     * an answer after the wait still lands (the lookup is not cancelled) and
+     * calls [onPlayCountry], so a slow Play still corrects the context.
+     */
+    internal suspend fun playCountry(waitMs: Long): String? {
+        playCountryAnswer?.let { return it }
+        val lookup = synchronized(playCountryLock) {
+            playCountryLookup ?: scope.async { lookUpPlayCountry() }.also {
+                playCountryLookup = it
+                playCountryWaitOver = false
+            }
+        }
+        return try {
+            withTimeoutOrNull(waitMs) { lookup.await() }
+                ?: rememberedPlayCountry().also { playCountryWaitOver = true }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            rememberedPlayCountry()
+        }
+    }
+
+    private fun rememberedPlayCountry(): String? =
+        isoCountry(client.deviceLocal.getString(DL_PLAY_COUNTRY))
+
+    private suspend fun lookUpPlayCountry(): String? {
+        try {
+            store.ensureReady()
+            val answer = store.queryBillingCountry()
+            val code = isoCountry(answer.countryCode)
+            if (answer.billingResult.responseCode != BillingClient.BillingResponseCode.OK || code == null) {
+                SalesLog.info(SalesLog.Category.OBSERVER, "Play gave no billing country (${answer.billingResult.responseCode})")
+                synchronized(playCountryLock) { playCountryLookup = null }
+                return null
+            }
+            client.deviceLocal.put(mapOf(DL_PLAY_COUNTRY to code))
+            client.playCountry = code
+            playCountryAnswer = code
+            if (playCountryWaitOver) onPlayCountry?.invoke(code)
+            return code
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            SalesLog.info(SalesLog.Category.OBSERVER, "Play billing country lookup failed")
+            synchronized(playCountryLock) { playCountryLookup = null }
+            return null
+        }
     }
 
     /** Stop sweeping, cancel timers and release the Play connection ([SalesCentral.reset]). */
@@ -1017,6 +1087,9 @@ class PlayBillingConnector internal constructor(
     }.toString()
 
     internal companion object {
+        /** [SalesClient.deviceLocal] key: the last Play account country Play gave this device. */
+        const val DL_PLAY_COUNTRY = "play_country"
+
         /**
          * Google refunds and revokes a purchase nobody acknowledged within
          * three days of it becoming PURCHASED

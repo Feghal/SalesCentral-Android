@@ -6,7 +6,9 @@ import com.android.billingclient.api.AcknowledgePurchaseParams
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
 import com.android.billingclient.api.BillingFlowParams
+import com.android.billingclient.api.BillingConfig
 import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.GetBillingConfigParams
 import com.android.billingclient.api.ConsumeParams
 import com.android.billingclient.api.PendingPurchasesParams
 import com.android.billingclient.api.ProductDetails
@@ -61,6 +63,9 @@ internal interface PlayStore {
         obfuscatedAccountId: String?,
     ): BillingResult
 
+    /** The country of the user's Play account, as Play says it. */
+    suspend fun queryBillingCountry(): BillingCountryResult
+
     suspend fun acknowledge(purchaseToken: String): BillingResult
 
     suspend fun consume(purchaseToken: String): BillingResult
@@ -78,6 +83,12 @@ internal class ProductQueryResult(
     val products: List<ProductDetails>,
     /** Product id → Play's reason it was not returned (Play Billing 8+ reports these). */
     val unfetched: Map<String, String>,
+)
+
+/** [PlayStore.queryBillingCountry]'s answer: [countryCode] is Play's raw value, set only with an OK result. */
+internal class BillingCountryResult(
+    val billingResult: BillingResult,
+    val countryCode: String?,
 )
 
 /** [PlayStore.queryPurchases]'s answer. */
@@ -240,6 +251,15 @@ internal class BillingClientPlayStore internal constructor(
         return withContext(Dispatchers.Main) {
             billingClient.launchBillingFlow(activity, flowBuilder.build())
         }
+    }
+
+    override suspend fun queryBillingCountry(): BillingCountryResult {
+        val deferred = CompletableDeferred<BillingCountryResult>()
+        // `config` typed nullable: Play hands none with a failed result.
+        billingClient.getBillingConfigAsync(GetBillingConfigParams.newBuilder().build()) { billingResult, config: BillingConfig? ->
+            deferred.complete(BillingCountryResult(billingResult, config?.countryCode))
+        }
+        return deferred.await()
     }
 
     override suspend fun acknowledge(purchaseToken: String): BillingResult =
