@@ -358,10 +358,11 @@ class SalesClient(
         // One locked block decides stale-or-current AND performs every session write (token, user,
         // caches, web checkout), so a switch can never land between the check and the writes.
         // Side effects that must not run under the lock come after, and only for a current answer.
-        val token = resp.optString("token", "")
+        // JsonUtil.optString: Android's org.json answers "null" for a JSON null.
+        val token = JsonUtil.optString(resp, "token")
         val stale = synchronized(lock) {
             if (epoch != sessionEpoch) return@synchronized true
-            if (token.isNotEmpty()) tokenStore.write(token)
+            if (token != null) tokenStore.write(token)
             _currentUser = user
             _configuredProducts = resp.optJSONArray("products")?.let { arr ->
                 (0 until arr.length()).mapNotNull { i ->
@@ -847,8 +848,8 @@ class SalesClient(
         val user = resp.optJSONObject("user")?.let { SalesUser.fromJson(it) }
             ?: throw SalesError.Decoding("linkAccount response: missing 'user'")
         if (switched) {
-            val token = resp.optString("token", "")
-            if (token.isEmpty()) throw SalesError.Decoding("linkAccount response: switched without 'token'")
+            val token = JsonUtil.optString(resp, "token")
+                ?: throw SalesError.Decoding("linkAccount response: switched without 'token'")
             // Token, user and epoch change together: from here every request sent before the
             // switch is stale (see [sessionEpoch]).
             synchronized(lock) {
@@ -860,6 +861,8 @@ class SalesClient(
             SalesLog.info(SalesLog.Category.SDK, "linkAccount — switched to the account holder's session (user=${user.id})")
             try {
                 ensureUser()
+            } catch (e: CancellationException) {
+                throw e // the switch stands; a cancelled caller stops here
             } catch (e: Exception) {
                 SalesLog.warn(SalesLog.Category.SDK, "linkAccount — bundle refresh after the switch failed: ${e.message}")
             }

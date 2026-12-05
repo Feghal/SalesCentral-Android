@@ -3,6 +3,7 @@ package com.salescentral.sdk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CountDownLatch
@@ -12,6 +13,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -215,6 +217,67 @@ class LinkAccountTest {
         assertEquals("holder", store.user.value!!.id)
         assertEquals("pro", store.subscription.value!!.premium.tier)
         assertTrue(transport.requests.last().url.endsWith("/dddddddddddd"))
+    }
+
+    @Test
+    fun `a switch whose subscription re-read fails does not keep the previous identity's subscription`() = runTest {
+        val transport = FakeTransport()
+        val store = SalesStore(TestFixtures.client(transport))
+        transport.enqueue(200, TestFixtures.bundleJson())
+        transport.enqueue(200, """{ "subscription": null, "premium": { "tier": "pro" } }""")
+        store.bootstrap(UserContext())
+        assertEquals("pro", store.subscription.value!!.premium.tier)
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        transport.enqueue(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"))
+        transport.enqueueNetworkFailure()
+        assertTrue(store.linkAccount("id-tok").switched)
+
+        assertNull("the phone's own subscription is not shown as the holder's", store.subscription.value)
+        assertEquals("holder", store.user.value!!.id)
+    }
+
+    @Test
+    fun `a JSON null token is absent - switched with it is a decoding error, a bundle with it writes nothing`() = runTest {
+        val transport = FakeTransport()
+        val tokens = InMemoryTokenStore()
+        val client = bootstrapped(transport, tokens)
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": null, "user": ${userJson("holder")} }""")
+        try {
+            client.linkAccount("id-tok")
+            fail("expected SalesError.Decoding")
+        } catch (_: SalesError.Decoding) {
+        }
+        assertEquals("jwt-1", tokens.read())
+
+        transport.enqueue(200, """{ "token": null, "user": ${userJson("u1")} }""")
+        client.ensureUser()
+        assertEquals("jwt-1", tokens.read())
+    }
+
+    @Test
+    fun `a caller cancelled during the post-switch refresh is cancelled, the switch stands`() = runBlocking {
+        val transport = FakeTransport()
+        val tokens = InMemoryTokenStore()
+        val client = bootstrapped(transport, tokens)
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        val gate = CompletableDeferred<Unit>()
+        transport.enqueueGated(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"), gate)
+        var returned = false
+        val link = launch(Dispatchers.Default) {
+            client.linkAccount("id-tok")
+            returned = true
+        }
+        waitFor { transport.requests.size == 3 }
+        link.cancel()
+        withTimeout(10_000) { link.join() }
+        gate.complete(Unit)
+
+        assertFalse("linkAccount rethrows the cancellation instead of returning", returned)
+        assertEquals("jwt-holder", tokens.read())
+        assertEquals("holder", client.currentUser!!.id)
     }
 
     private fun waitFor(cond: () -> Boolean) {

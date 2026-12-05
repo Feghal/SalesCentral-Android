@@ -352,6 +352,8 @@ class SalesStore(val client: SalesClient) {
             _user.value = client.currentUser ?: result.user
             _products.value = client.configuredProducts
             _retention.value = client.retentionStatus
+            // The previous identity's rows are not the holder's: none until the re-read answers.
+            _subscription.value = null
             refreshSubscription()
         }
         return result
