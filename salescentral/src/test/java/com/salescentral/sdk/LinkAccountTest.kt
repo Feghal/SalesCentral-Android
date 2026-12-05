@@ -280,6 +280,28 @@ class LinkAccountTest {
         assertEquals("holder", client.currentUser!!.id)
     }
 
+    @Test
+    fun `a store link cancelled after the switch landed shows the holder, not the previous identity`() = runBlocking {
+        val transport = FakeTransport()
+        val store = SalesStore(TestFixtures.client(transport))
+        transport.enqueue(200, TestFixtures.bundleJson())
+        transport.enqueue(200, """{ "subscription": null, "premium": { "tier": "pro" } }""")
+        store.bootstrap(UserContext())
+        assertEquals("pro", store.subscription.value!!.premium.tier)
+
+        transport.enqueue(200, """{ "ok": true, "switched": true, "token": "jwt-holder", "user": ${userJson("holder")} }""")
+        val gate = CompletableDeferred<Unit>()
+        transport.enqueueGated(200, TestFixtures.bundleJson(userId = "holder").replace("jwt-1", "jwt-holder"), gate)
+        val link = launch(Dispatchers.Default) { store.linkAccount("id-tok") }
+        waitFor { transport.requests.size == 4 }
+        link.cancel()
+        withTimeout(10_000) { link.join() }
+        gate.complete(Unit)
+
+        assertEquals("the store follows the switch the client already made", "holder", store.user.value!!.id)
+        assertNull("the phone's own subscription is not shown as the holder's", store.subscription.value)
+    }
+
     private fun waitFor(cond: () -> Boolean) {
         val until = System.currentTimeMillis() + 5_000
         while (!cond()) {

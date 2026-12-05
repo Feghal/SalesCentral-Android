@@ -347,16 +347,29 @@ class SalesStore(val client: SalesClient) {
      * re-read.
      */
     suspend fun linkAccount(firebaseIdToken: String): LinkAccountResult {
-        val result = client.linkAccount(firebaseIdToken)
+        val epoch = client.sessionEpochSnapshot()
+        val result = try {
+            client.linkAccount(firebaseIdToken)
+        } catch (e: CancellationException) {
+            // The client writes a switch before its post-switch refresh, which a cancelled caller
+            // stops: when the session moved, the store still follows it (nothing here suspends).
+            if (!client.isCurrentSession(epoch)) adoptSession(client.currentUser)
+            throw e
+        }
         if (result.switched) {
-            _user.value = client.currentUser ?: result.user
-            _products.value = client.configuredProducts
-            _retention.value = client.retentionStatus
-            // The previous identity's rows are not the holder's: none until the re-read answers.
-            _subscription.value = null
+            adoptSession(client.currentUser ?: result.user)
             refreshSubscription()
         }
         return result
+    }
+
+    /** The client's session after a switch, copied into the flows. */
+    private fun adoptSession(user: SalesUser?) {
+        if (user != null) _user.value = user
+        _products.value = client.configuredProducts
+        _retention.value = client.retentionStatus
+        // The previous identity's rows are not the holder's: none until the re-read answers.
+        _subscription.value = null
     }
 
     /** See [SalesClient.cancelWebSubscription]; then [subscription] is re-read. */
