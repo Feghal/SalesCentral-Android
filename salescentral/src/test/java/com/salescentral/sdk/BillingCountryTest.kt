@@ -1,7 +1,13 @@
 package com.salescentral.sdk
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -125,6 +131,101 @@ class BillingCountryTest {
         assertEquals("DE", second.connector.playCountry(3_000))
         rig.close()
         second.close()
+    }
+
+    @Test
+    fun `with a country remembered, playCountry answers it at once and reports a different late answer`() = runTest {
+        val play = FakePlayStore().apply { hangBillingCountry = true }
+        val rig = rig(this, play)
+        rig.client.deviceLocal.put(mapOf("play_country" to "DE"))
+        val late = mutableListOf<String>()
+        rig.connector.onPlayCountry = { late += it }
+
+        val country = rig.connector.playCountry(3_000)
+
+        assertEquals("DE", country)
+        assertEquals("no wait for Play", 0L, testScheduler.currentTime)
+        assertEquals("the connector itself puts the remembered country in the context", "DE", rig.client.playCountry)
+        assertTrue(late.isEmpty())
+
+        play.lateBillingCountry.complete("ru")
+        runCurrent()
+
+        assertEquals(listOf("RU"), late)
+        assertEquals("RU", rig.client.playCountry)
+        assertEquals("RU", rig.client.deviceLocal.getString("play_country"))
+        rig.close()
+    }
+
+    @Test
+    fun `a late answer equal to the remembered country is not reported - the bootstrap already carried it`() = runTest {
+        val play = FakePlayStore().apply { hangBillingCountry = true }
+        val rig = rig(this, play)
+        rig.client.deviceLocal.put(mapOf("play_country" to "RU"))
+        val late = mutableListOf<String>()
+        rig.connector.onPlayCountry = { late += it }
+
+        assertEquals("RU", rig.connector.playCountry(3_000))
+        play.lateBillingCountry.complete("ru")
+        runCurrent()
+
+        assertTrue(late.isEmpty())
+        assertEquals("RU", rig.client.playCountry)
+        rig.close()
+    }
+
+    @Test
+    fun `with nothing remembered, playCountry waits for Play's answer`() = runTest {
+        val play = FakePlayStore().apply { hangBillingCountry = true }
+        val rig = rig(this, play)
+        val late = mutableListOf<String>()
+        rig.connector.onPlayCountry = { late += it }
+        var result: String? = "unset"
+
+        launch { result = rig.connector.playCountry(3_000) }
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals("still waiting", "unset", result)
+
+        play.lateBillingCountry.complete("kz")
+        runCurrent()
+
+        assertEquals("KZ", result)
+        assertEquals("KZ", rig.client.playCountry)
+        assertTrue("an answer in time is not late", late.isEmpty())
+        rig.close()
+    }
+
+    @Test
+    fun `a late Play country before the first token is sent once the bootstrap lands`() = runTest {
+        val transport = FakeTransport()
+        val client = TestFixtures.client(transport)
+        val requests = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        client.requestScope = requests
+        client.simCountryProvider = { null }
+        val store = SalesStore(client)
+        val gate = CompletableDeferred<Unit>()
+        transport.enqueueGated(200, TestFixtures.bundleJson(), gate)
+        transport.enqueue(200, """{ "subscription": null, "premium": { "tier": "free" } }""")
+        transport.enqueue(200, TestFixtures.bundleJson())
+
+        // First launch: Play slower than the wait, the bootstrap goes out without a country.
+        val boot = async { store.ensureBootstrapped() }
+        runCurrent()
+        assertEquals(1, transport.requests.size)
+        // Play answers while that bootstrap is still in flight (no token yet).
+        client.playCountry = "ru"
+        val late = async { store.refreshAfterLatePlayCountry() }
+        runCurrent()
+        gate.complete(Unit)
+        boot.await()
+        late.await()
+
+        val creates = transport.requests.filter { it.url.endsWith("/aaaaaaaaaaaa") }
+        assertFalse(JSONObject(creates.first().body!!).has("billing"))
+        assertEquals("the country is sent once a user exists", 2, creates.size)
+        assertEquals("RU", JSONObject(creates.last().body!!).getJSONObject("billing").getString("playCountry"))
+        requests.cancel()
     }
 
     @Test

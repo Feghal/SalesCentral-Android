@@ -476,6 +476,18 @@ class SalesStore(val client: SalesClient) {
     /** Pull the user's active variant assignments. */
     fun activeExperiments(): Map<String, String> = client.activeExperiments()
 
+    /**
+     * Play named the account's country after [SalesCentral.start] stopped
+     * waiting, and it is not the one the bootstrap carried: send the user
+     * context again. Bootstraps first — a refresh without a token does
+     * nothing, so an answer landing before the first user exists (a first
+     * launch, its bootstrap still in flight) would be lost for the process.
+     */
+    internal suspend fun refreshAfterLatePlayCountry() {
+        ensureBootstrapped()
+        refreshConfig()
+    }
+
     /** Force-refresh the bundled config from the server. */
     suspend fun refreshConfig() {
         try {

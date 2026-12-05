@@ -90,11 +90,7 @@ object SalesCentral {
         _sessionReplaced.tryEmit(Unit)
     }
 
-    /** The Play country the bootstrap's user context carried (null = none). */
-    @Volatile
-    private var bootstrapPlayCountry: String? = null
-
-    /** How long start() waits for Play to name the account's country. */
+    /** How long start() waits for Play to name the account's country, when this device remembers none. */
     private const val PLAY_COUNTRY_WAIT_MS = 3_000L
     private val configLock = Any()
 
@@ -140,12 +136,13 @@ object SalesCentral {
             }
             SalesLog.info(SalesLog.Category.SDK, "start() — bootstrapping…")
             val store = _store!!
-            // Tell the server where this user pays from (Play account country,
-            // the last one remembered when Play is slow or cannot say).
+            // Tell the server where this user pays from: the Play account's
+            // country, which the connector puts in the client's context itself.
+            // Only a device that remembers none waits for Play (up to 3 s);
+            // otherwise the remembered one goes at once, and a different late
+            // answer refreshes the context (onPlayCountry).
             if (!shared.analyticsOnly) {
-                val playCountry = _billing?.playCountry(PLAY_COUNTRY_WAIT_MS)
-                _client?.playCountry = playCountry
-                bootstrapPlayCountry = playCountry
+                _billing?.playCountry(PLAY_COUNTRY_WAIT_MS)
             }
             // Single-flight: concurrent start()/loadProducts triggers share ONE
             // attempt (no duplicate user creation), and a failed attempt leaves
@@ -249,13 +246,9 @@ object SalesCentral {
             val store = SalesStore(client)
             billing.onObservedPurchaseApplied = { store.refreshSubscription() }
             client.onSessionReplaced = { announceSessionReplaced() }
-            // Play answered after start() stopped waiting: send the context again, once.
-            billing.onPlayCountry = { country ->
-                if (country != bootstrapPlayCountry) {
-                    bootstrapPlayCountry = country
-                    scope.launch { store.refreshConfig() }
-                }
-            }
+            // Play answered after start() stopped waiting, with a country the
+            // bootstrap did not carry: send the context again, once a user exists.
+            billing.onPlayCountry = { scope.launch { store.refreshAfterLatePlayCountry() } }
             // Every return to the foreground re-sweeps Play's purchases: ones
             // that completed while the app was away, and retries that are due.
             store.foregroundHook = { billing.onForeground() }

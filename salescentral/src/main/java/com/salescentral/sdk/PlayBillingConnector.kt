@@ -166,8 +166,9 @@ class PlayBillingConnector internal constructor(
     }
 
     /**
-     * Called with Play's country when it answers AFTER [playCountry] gave up
-     * waiting: the user context the bootstrap sent lacked it.
+     * Called with Play's country when it answers AFTER [playCountry] stopped
+     * waiting (or did not wait: a country was remembered) and differs from the
+     * one [playCountry] answered: the user context the bootstrap sent lacked it.
      */
     @Volatile
     internal var onPlayCountry: ((String) -> Unit)? = null
@@ -175,34 +176,54 @@ class PlayBillingConnector internal constructor(
     @Volatile
     private var playCountryAnswer: String? = null
     private val playCountryLock = Any()
-    private var playCountryLookup: Deferred<String?>? = null
 
-    @Volatile
+    // Guarded by playCountryLock.
+    private var playCountryLookup: Deferred<String?>? = null
     private var playCountryWaitOver = false
+    /** What [playCountry] answered when it stopped waiting (the remembered country, or null). */
+    private var playCountryGiven: String? = null
 
     /**
-     * The country of the user's Play account, upper-case ISO alpha-2: Play's
-     * answer, waiting at most [waitMs] for it; failing that, the last country
-     * Play gave this device ([SalesClient.deviceLocal]), or null. Never throws.
-     * Play's answer is written to the device and to [SalesClient.playCountry];
-     * an answer after the wait still lands (the lookup is not cancelled) and
-     * calls [onPlayCountry], so a slow Play still corrects the context.
+     * The country of the user's Play account, upper-case ISO alpha-2, for the
+     * bootstrap's user context. With nothing remembered, Play's answer, waiting
+     * at most [waitMs] for it. With a country remembered — the last one Play
+     * gave this device ([SalesClient.deviceLocal]) — that one at once, without
+     * waiting (1.9.0, a first launch is the only one that waits). Never throws.
+     *
+     * The answer is in [SalesClient.playCountry] when this returns, written
+     * here, and the remembered country only while Play has not answered, so it
+     * never overwrites a fresh answer. Play's answer is written to the device
+     * and to [SalesClient.playCountry]; an answer after the wait still lands
+     * (the lookup is not cancelled) and calls [onPlayCountry] when it differs
+     * from what this returned, so a slow Play or a changed account still
+     * corrects the context.
      */
     internal suspend fun playCountry(waitMs: Long): String? {
         playCountryAnswer?.let { return it }
+        val remembered = rememberedPlayCountry()
         val lookup = synchronized(playCountryLock) {
-            playCountryLookup ?: scope.async { lookUpPlayCountry() }.also {
-                playCountryLookup = it
-                playCountryWaitOver = false
-            }
+            // A caller is waiting again (start() retried after an offline launch): an answer now is in time.
+            playCountryWaitOver = false
+            playCountryLookup ?: scope.async { lookUpPlayCountry() }.also { playCountryLookup = it }
         }
-        return try {
-            withTimeoutOrNull(waitMs) { lookup.await() }
-                ?: rememberedPlayCountry().also { playCountryWaitOver = true }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            rememberedPlayCountry()
+        if (remembered == null) {
+            val fresh = try {
+                withTimeoutOrNull(waitMs) { lookup.await() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (fresh != null) return fresh
+        }
+        // Stop waiting — unless Play answered meanwhile: its answer wins and is already in the client.
+        return synchronized(playCountryLock) {
+            playCountryAnswer ?: run {
+                playCountryWaitOver = true
+                playCountryGiven = remembered
+                if (remembered != null) client.playCountry = remembered
+                remembered
+            }
         }
     }
 
@@ -220,9 +241,12 @@ class PlayBillingConnector internal constructor(
                 return null
             }
             client.deviceLocal.put(mapOf(DL_PLAY_COUNTRY to code))
-            client.playCountry = code
-            playCountryAnswer = code
-            if (playCountryWaitOver) onPlayCountry?.invoke(code)
+            val late = synchronized(playCountryLock) {
+                client.playCountry = code
+                playCountryAnswer = code
+                playCountryWaitOver && code != playCountryGiven
+            }
+            if (late) onPlayCountry?.invoke(code)
             return code
         } catch (e: CancellationException) {
             throw e
