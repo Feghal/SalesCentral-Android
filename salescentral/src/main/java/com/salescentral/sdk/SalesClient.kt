@@ -112,13 +112,33 @@ class SalesClient(
     private val lock = Any()
 
     /**
-     * Bumped (under [lock], together with the token and user) whenever [linkAccount] switches
-     * the session. A request remembers the epoch it was sent in; when its answer lands in a later
-     * epoch it belongs to the abandoned session, so it must not write a token, replace the user,
-     * or wipe the new session on a 401.
+     * Bumped (under [lock], together with the token and user) whenever the session is replaced:
+     * [linkAccount] switches, [restorePurchases] adopts the purchases' owner, [clearUser] signs out.
+     * A request remembers the epoch it was sent in; when its answer lands in a later epoch it
+     * belongs to the abandoned session, so it must not write a token, the user, credits, retention
+     * or premium, or wipe the new session on a 401.
      */
     private var sessionEpoch = 0L
     private fun currentEpoch(): Long = synchronized(lock) { sessionEpoch }
+
+    /** The session a request is sent in: its epoch and the user token, read together under [lock]. */
+    private class SessionSnapshot(val epoch: Long, val userToken: String?)
+
+    private fun sessionSnapshot(): SessionSnapshot = synchronized(lock) { SessionSnapshot(sessionEpoch, tokenStore.read()) }
+
+    /** For [SalesStore]: snapshot the epoch before a request, and drop its answer when [isCurrentSession] says it moved. */
+    internal fun sessionEpochSnapshot(): Long = currentEpoch()
+
+    internal fun isCurrentSession(epoch: Long): Boolean = currentEpoch() == epoch
+
+    /** Runs [write] under [lock] only while [epoch] is still the session's; false (nothing written) once it moved. */
+    private inline fun writeIfCurrent(epoch: Long, what: String, write: () -> Unit): Boolean {
+        val current = synchronized(lock) {
+            (epoch == sessionEpoch).also { if (it) write() }
+        }
+        if (!current) SalesLog.info(SalesLog.Category.SDK, "dropped $what answered after the session changed")
+        return current
+    }
 
     private var _currentUser: SalesUser? = null
     private var _configuredProducts: List<SalesProduct> = emptyList()
@@ -238,8 +258,9 @@ class SalesClient(
      */
     suspend fun ensureUser(context: UserContext = defaultUserContext()): SalesUser {
         context.clientId = clientId() // idempotent-create key (see clientId())
-        val epoch = currentEpoch()
-        val attachUserToken = tokenStore.read() != null
+        val session = sessionSnapshot()
+        val epoch = session.epoch
+        val attachUserToken = session.userToken != null
         val body = context.toJson()
         // Concurrent calls that would send the identical request — the
         // bootstrap, a foreground refresh, a paywall cache miss at app start —
@@ -258,6 +279,7 @@ class SalesClient(
                             method = "POST",
                             body = body,
                             attachUserToken = attachUserToken,
+                            session = session,
                         ),
                         epoch,
                     )
@@ -392,14 +414,15 @@ class SalesClient(
             // read as "leave this key alone" server-side.
             wire.put(key, value?.toJsonValue() ?: JSONObject.NULL)
         }
-        val epoch = currentEpoch()
+        val session = sessionSnapshot()
         val resp = request(
             SalesConfig.Endpoint.CREATE_OR_FETCH_USER,
             method = "POST",
             body = JSONObject().put("properties", wire),
             attachUserToken = true,
+            session = session,
         )
-        return absorbBundle(resp, epoch)
+        return absorbBundle(resp, session.epoch)
     }
 
     /**
@@ -442,15 +465,18 @@ class SalesClient(
             attachUserToken = false,
         )
         val resp = RestoreResult.fromJson(respJson)
-        tokenStore.write(resp.token)
-        if (!outbox.isEmpty) requestFlush()
+        // The purchases' owner replaces the session: a new epoch, so nothing sent before the
+        // restore can write over it (see [sessionEpoch]).
         synchronized(lock) {
+            tokenStore.write(resp.token)
             _currentUser = resp.user
             resp.products?.let { _configuredProducts = it }
             resp.paywalls?.let { pw -> _paywallsByKey = pw.associateBy { it.key } }
             resp.remoteConfig?.let { _remoteConfigCache = it }
             resp.experimentAssignments?.let { _experimentAssignments = it }
+            sessionEpoch++
         }
+        if (!outbox.isEmpty) requestFlush()
         absorbAnalyticsOnly(respJson)
         absorbWebCheckout(respJson)
         return resp
@@ -467,13 +493,15 @@ class SalesClient(
      * outbox (queued events belonged to the identity being discarded).
      */
     fun clearUser() {
-        tokenStore.clear()
-        tokenStore.clearClientId()
+        // A new epoch: an answer to a request sent before the sign-out cannot bring the session back.
         synchronized(lock) {
+            tokenStore.clear()
+            tokenStore.clearClientId()
             _currentUser = null
             _paywallsByKey = emptyMap()
             _remoteConfigCache = emptyMap()
             _experimentAssignments = emptyMap()
+            sessionEpoch++
         }
         _webCheckout.value = null
         // The outbox is memory-only and unconditional here: anything queued
@@ -571,14 +599,16 @@ class SalesClient(
         if (receipts.isEmpty()) {
             throw SalesError.InvalidState("applyReceipts called with empty receipts")
         }
+        val session = sessionSnapshot()
         val respJson = request(
             SalesConfig.Endpoint.APPLY_PURCHASES,
             method = "POST",
             body = JSONObject().put("receipts", JSONArray(receipts)),
             attachUserToken = true,
+            session = session,
         )
         val resp = ApplyResult.fromJson(respJson)
-        resp.user?.let { u -> synchronized(lock) { _currentUser = u } }
+        resp.user?.let { u -> writeIfCurrent(session.epoch, "a receipt upload") { _currentUser = u } }
         return resp
     }
 
@@ -628,14 +658,16 @@ class SalesClient(
             put("reason", reason)
             idempotencyKey?.let { put("idempotencyKey", it) }
         }
+        val session = sessionSnapshot()
         val resp = request(
             SalesConfig.Endpoint.SPEND_CREDITS,
             method = "POST",
             body = body,
             attachUserToken = true,
+            session = session,
         )
         val credits = Credits.fromJson(resp)
-        synchronized(lock) {
+        writeIfCurrent(session.epoch, "a spendCredits") {
             _currentUser = _currentUser?.copy(credits = credits)
         }
         return credits
@@ -670,14 +702,16 @@ class SalesClient(
                 "claimReward token not configured — regenerate SalesCentral.json from the admin's SDK config card",
             )
         }
+        val session = sessionSnapshot()
         val resp = request(
             SalesConfig.Endpoint.CLAIM_REWARD,
             method = "POST",
             body = null,
             attachUserToken = true,
+            session = session,
         )
         val result = RetentionClaimResult.fromJson(resp)
-        synchronized(lock) {
+        writeIfCurrent(session.epoch, "a claimReward") {
             result.retention?.let { _retentionStatus = it }
             _currentUser = _currentUser?.copy(credits = result.credits)
         }
@@ -716,15 +750,17 @@ class SalesClient(
             )
         }
         val body = JSONObject().put("code", normalisePromoCode(code))
+        val session = sessionSnapshot()
         val resp = request(
             SalesConfig.Endpoint.REDEEM_PROMO_CODE,
             method = "POST",
             body = body,
             attachUserToken = true,
+            session = session,
         )
         val result = PromoRedemptionResult.fromJson(resp)
         if (result is PromoRedemptionResult.Redeemed && result.user != null) {
-            synchronized(lock) { _currentUser = result.user }
+            writeIfCurrent(session.epoch, "a promo redemption") { _currentUser = result.user }
         }
         SalesLog.info(
             SalesLog.Category.SDK,
@@ -1861,9 +1897,14 @@ class SalesClient(
         body: JSONObject?,
         attachUserToken: Boolean,
         isAttestRetry: Boolean = false,
+        /**
+         * The session this request belongs to. A caller that writes the answer takes it before the
+         * call and checks its epoch on the way back, so the token sent and the epoch checked match.
+         */
+        session: SessionSnapshot = sessionSnapshot(),
     ): JSONObject {
         val url = config.urlFor(endpoint)
-        val epoch = currentEpoch()
+        val epoch = session.epoch
         val headers = mutableMapOf<String, String>()
         headers["x-app-key"] = config.apiKey
         // The user token as of the call, read BEFORE waiting for a turn below
@@ -1872,7 +1913,7 @@ class SalesClient(
         // (it is empty then) — the server answers a tokenless spend 401 and
         // makes a NEW user for a tokenless properties update.
         if (attachUserToken) {
-            tokenStore.read()?.let { headers["x-user-token"] = it }
+            session.userToken?.let { headers["x-user-token"] = it }
         }
         val bodyData: ByteArray? = body?.toString()?.toByteArray(Charsets.UTF_8)
         if (bodyData != null) headers["Content-Type"] = "application/json"
@@ -1916,8 +1957,9 @@ class SalesClient(
                     (err.message?.let { " message=$it" } ?: ""),
             )
             // Ingest state the server attached to the error body before
-            // throwing — the response is authoritative even on a 4xx.
-            err.retention?.let { r -> synchronized(lock) { _retentionStatus = r } }
+            // throwing — the response is authoritative even on a 4xx, for the
+            // session it was sent in.
+            err.retention?.let { r -> writeIfCurrent(epoch, "an error body's retention") { _retentionStatus = r } }
             // Attest rejections are about the DEVICE key, not the user
             // session — recover the key, don't wipe the user.
             if (resp.status == 401 && err.error == "unknown_attest_key" &&
@@ -1925,9 +1967,10 @@ class SalesClient(
             ) {
                 // The server does not know the key — or, since 1.6.1, knows it
                 // with a device key this install no longer holds. Drop it and its
-                // device key, register a new one, retry once.
+                // device key, register a new one, retry once — in the same session:
+                // the original user token and epoch, never a token adopted meanwhile.
                 tokenStore.readAttestKeyId()?.let { discardAttestKey(it) } ?: tokenStore.clearAttestKeyId()
-                return request(endpoint, method, body, attachUserToken, isAttestRetry = true)
+                return request(endpoint, method, body, attachUserToken, isAttestRetry = true, session = session)
             }
             // 403 token_key_mismatch: the user JWT is bound to a previous
             // device key (e.g. after re-attestation) — the session is stale,

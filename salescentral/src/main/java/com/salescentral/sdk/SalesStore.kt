@@ -97,11 +97,33 @@ class SalesStore(val client: SalesClient) {
      */
     suspend fun syncAfterPurchase(user: SalesUser?) {
         user?.let { _user.value = it }
-        _subscription.value = try {
+        readSubscription()?.let { _subscription.value = it }
+    }
+
+    /**
+     * A `currentSubscription()` read for the session it was sent in: null when it failed, or when
+     * the session changed while it was on the wire (an account switch, a restore, a sign-out) —
+     * that answer belongs to the abandoned session and must not reach [subscription] or [user].
+     */
+    private suspend fun readSubscription(): CurrentSubscriptionResponse? {
+        val epoch = client.sessionEpochSnapshot()
+        val sub = try {
             client.currentSubscription()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            _subscription.value
+            return null
         }
+        if (!client.isCurrentSession(epoch)) {
+            SalesLog.info(SalesLog.Category.SDK, "dropped a subscription read answered after the session changed")
+            return null
+        }
+        return sub
+    }
+
+    /** Runs [write] only when the session is still the one [epoch] was taken in. */
+    private inline fun ifCurrentSession(epoch: Long, write: () -> Unit) {
+        if (client.isCurrentSession(epoch)) write()
     }
 
     // ------------------------------------------------------------------
@@ -122,11 +144,15 @@ class SalesStore(val client: SalesClient) {
                 // fetch, no foreground re-sync. Sessions still track.
                 SalesLog.info(SalesLog.Category.SDK, "bootstrap — analyticsOnly (server): skipping subscription fetch + foreground refresh")
             } else {
-                _subscription.value = try {
+                val epoch = client.sessionEpochSnapshot()
+                val sub = try {
                     client.currentSubscription()
                 } catch (_: Exception) {
                     null
                 }
+                // A switch (or restore) while the read was on the wire: the answer is the old
+                // session's, and the switch has already set the new one's.
+                if (client.isCurrentSession(epoch)) _subscription.value = sub
                 // Re-sync subscription/premium from the server whenever the app
                 // returns to the foreground (catches renewals / refunds on resume),
                 // after kicking off the Play purchase sweep (see foregroundHook).
@@ -205,6 +231,7 @@ class SalesStore(val client: SalesClient) {
         _products.value = client.configuredProducts
         _retention.value = client.retentionStatus
         var refreshError: SalesError? = null
+        val epoch = client.sessionEpochSnapshot()
         val subscription = try {
             client.currentSubscription()
         } catch (e: CancellationException) {
@@ -216,7 +243,8 @@ class SalesStore(val client: SalesClient) {
             refreshError = SalesError.Network(e.message ?: e.javaClass.simpleName)
             null
         }
-        _subscription.value = subscription
+        // Only for the restored session: a switch meanwhile has set its own.
+        ifCurrentSession(epoch) { _subscription.value = subscription }
         return RestorePurchasesOutcome.Completed(result, subscription, refreshError)
     }
 
@@ -250,7 +278,8 @@ class SalesStore(val client: SalesClient) {
      * was copied and the observer-path grant never reached [user]). The
      * premium always comes from this call's GET, never from the client's
      * snapshot, which may predate an earlier refresh. A failed GET leaves
-     * [user] and [subscription] untouched.
+     * [user] and [subscription] untouched, and so does one answered after the
+     * session changed (an account switch, a restore or a sign-out meanwhile).
      *
      * Note: [isPaid] / [tier] are already expiry-aware locally (they respect
      * `expiresAt` with no network), so this is for re-syncing server changes
@@ -258,11 +287,7 @@ class SalesStore(val client: SalesClient) {
      */
     suspend fun refreshSubscription() {
         if (client.analyticsOnly) return
-        val sub = try {
-            client.currentSubscription()
-        } catch (_: Exception) {
-            return
-        }
+        val sub = readSubscription() ?: return
         _subscription.value = sub
         _user.value = (client.currentUser ?: _user.value)?.copy(premium = sub.premium)
     }
@@ -270,13 +295,10 @@ class SalesStore(val client: SalesClient) {
     /** Upload a single receipt — for the post-purchase flow. */
     suspend fun applyReceipt(receipt: String) {
         try {
+            val epoch = client.sessionEpochSnapshot()
             val r = client.applyReceipt(receipt)
-            r.user?.let { _user.value = it }
-            _subscription.value = try {
-                client.currentSubscription()
-            } catch (_: Exception) {
-                _subscription.value
-            }
+            ifCurrentSession(epoch) { r.user?.let { _user.value = it } }
+            readSubscription()?.let { _subscription.value = it }
         } catch (e: SalesError) {
             _lastError.value = e
         } catch (e: Exception) {
@@ -285,9 +307,10 @@ class SalesStore(val client: SalesClient) {
     }
 
     suspend fun spendCredits(amount: Int, reason: String, idempotencyKey: String? = null): Credits {
+        val epoch = client.sessionEpochSnapshot()
         val credits = client.spendCredits(amount, reason, idempotencyKey)
-        // Mutate `user` so UI updates without a re-fetch.
-        _user.value = _user.value?.copy(credits = credits)
+        // Mutate `user` so UI updates without a re-fetch — only the session it was spent in.
+        ifCurrentSession(epoch) { _user.value = _user.value?.copy(credits = credits) }
         return credits
     }
 
@@ -298,9 +321,12 @@ class SalesStore(val client: SalesClient) {
      * `e.code == "already_claimed"` etc.
      */
     suspend fun claimReward(): RetentionClaimResult {
+        val epoch = client.sessionEpochSnapshot()
         val result = client.claimReward()
-        result.retention?.let { _retention.value = it }
-        _user.value = _user.value?.copy(credits = result.credits)
+        ifCurrentSession(epoch) {
+            result.retention?.let { _retention.value = it }
+            _user.value = _user.value?.copy(credits = result.credits)
+        }
         return result
     }
 
@@ -309,8 +335,9 @@ class SalesStore(val client: SalesClient) {
 
     /** 1.7.0: see [SalesClient.redeemPromoCode]; on success [user] becomes the server's fresh user. */
     suspend fun redeemPromoCode(code: String): PromoRedemptionResult {
+        val epoch = client.sessionEpochSnapshot()
         val result = client.redeemPromoCode(code)
-        if (result is PromoRedemptionResult.Redeemed && result.user != null) _user.value = result.user
+        if (result is PromoRedemptionResult.Redeemed && result.user != null) ifCurrentSession(epoch) { _user.value = result.user }
         return result
     }
 

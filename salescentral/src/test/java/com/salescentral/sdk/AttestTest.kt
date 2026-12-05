@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -43,6 +44,10 @@ class AttestTest {
         var assertionLatencyMs = 0L
         /** keyId, 0-based attempt on that key → the error to throw, or null to sign. */
         var assertionError: (String, Int) -> Exception? = { _, _ -> null }
+        /** Runs inside [deleteDeviceKey] — a test can park a discard there. */
+        var onDeleteDeviceKey: suspend (String) -> Unit = {}
+
+        override suspend fun deleteDeviceKey(keyId: String) = onDeleteDeviceKey(keyId)
 
         override suspend fun generateKey(): String = "new-key-${generatedKeys.size + 1}".also { generatedKeys += it }
         override suspend fun attestKey(keyId: String, clientDataHash: ByteArray): ByteArray = "attestation-$keyId".toByteArray()
@@ -275,6 +280,36 @@ class AttestTest {
         val creates = rig.server.calls("aaaaaaaaaaaa")
         assertEquals(listOf("stored-key", "new-key-1"), creates.map { it.headers["x-attest-key-id"] })
         assertEquals("an attest error is not a session error: the retry keeps the user token", "user-jwt", creates[1].headers["x-user-token"])
+    }
+
+    @Test
+    fun `the unknown_attest_key retry stays in the session it was sent in`() = rigTest { rig ->
+        rig.client.ensureUser(UserContext())
+        assertEquals("jwt-1", rig.store.read())
+        var spends = 0
+        rig.server.handler = { req ->
+            if (req.url.endsWith("/eeeeeeeeeeee") && spends++ == 0) 401 to """{ "ok": false, "error": "unknown_attest_key" }""" else null
+        }
+        rig.server.routes["eeeeeeeeeeee"] = 200 to """{ "balance": 99, "locked": 0 }"""
+        rig.server.routes["777777777777"] = 200 to
+            """{ "ok": true, "switched": true, "token": "jwt-holder", "user": { "id": "holder", "premium": { "tier": "free" }, "credits": { "balance": 5 } } }"""
+        rig.server.routes["aaaaaaaaaaaa"] = 200 to TestFixtures.bundleJson(userId = "holder", balance = 5).replace("jwt-1", "jwt-holder")
+        // The spend's 401 parks it while it discards the key; the account switch lands meanwhile.
+        val discarding = kotlinx.coroutines.CompletableDeferred<Unit>()
+        rig.attest.onDeleteDeviceKey = { discarding.await() }
+
+        val spend = async { runCatching { rig.client.spendCredits(1, "x") } }
+        runCurrent()
+        assertTrue(rig.client.linkAccount("id-tok").switched)
+        discarding.complete(Unit)
+        assertEquals(99, spend.await().getOrThrow().balance)
+
+        val tries = rig.server.calls("eeeeeeeeeeee")
+        assertEquals(2, tries.size)
+        assertEquals("the retry carries the token it was first sent with", listOf("jwt-1", "jwt-1"), tries.map { it.headers["x-user-token"] })
+        assertEquals("jwt-holder", rig.store.read())
+        assertEquals("holder", rig.client.currentUser!!.id)
+        assertEquals("the pre-switch spend does not write the holder's credits", 5, rig.client.currentUser!!.credits.balance)
     }
 
     @Test
