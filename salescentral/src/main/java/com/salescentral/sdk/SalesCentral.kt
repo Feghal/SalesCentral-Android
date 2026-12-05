@@ -8,6 +8,10 @@ import com.android.billingclient.api.ProductDetails
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -63,6 +67,28 @@ object SalesCentral {
     private var _reconnectMonitor: NetworkMonitor? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val _sessionReplaced = MutableSharedFlow<Unit>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /**
+     * 1.9.0: emits when the session the phone adopted from [SalesClient.linkAccount] (the account
+     * holder's, after `switched: true`) is replaced by this install's own: a `403
+     * token_key_mismatch` re-mint, or a 401 that wiped the session. The phone then sees its
+     * original user, not the holder's purchases, until it links again — so link again on it
+     * (`ensureUser()` first: after a 401 wipe there is no session until one is made). Never emits
+     * for a session this install minted itself. No replay: collect it from start-up. Safe to
+     * collect before [start].
+     */
+    val sessionReplaced: SharedFlow<Unit> = _sessionReplaced.asSharedFlow()
+
+    /** Emit on [sessionReplaced]; never suspends, never blocks (the client calls it from its request path). */
+    internal fun announceSessionReplaced() {
+        _sessionReplaced.tryEmit(Unit)
+    }
 
     /** The Play country the bootstrap's user context carried (null = none). */
     @Volatile
@@ -222,6 +248,7 @@ object SalesCentral {
             client.receiptsProvider = { billing.queryCurrentReceipts() }
             val store = SalesStore(client)
             billing.onObservedPurchaseApplied = { store.refreshSubscription() }
+            client.onSessionReplaced = { announceSessionReplaced() }
             // Play answered after start() stopped waiting: send the context again, once.
             billing.onPlayCountry = { country ->
                 if (country != bootstrapPlayCountry) {

@@ -408,6 +408,13 @@ web.forEach { println("${it.displayName} ${it.price.amount} ${it.price.currency}
 // switched == true: the SDK adopted the holder's session and refreshed the store.
 val link = SalesCentral.store.linkAccount(firebaseIdToken)
 
+// The holder's session can be replaced by this install's own (a re-mint after the
+// device key changed, a 401): link again when it is. Collect from start-up (no replay).
+SalesCentral.sessionReplaced.collect {
+    SalesCentral.shared.ensureUser()          // after a 401 there is no session until one is made
+    SalesCentral.store.linkAccount(freshFirebaseIdToken())
+}
+
 // A FreeKassa subscription shows up in currentSubscription (SubscriptionDetail.isWeb).
 val sub = SalesCentral.shared.currentSubscription()
 // Stop or restart the renewal; both return the server's WebSubscription.

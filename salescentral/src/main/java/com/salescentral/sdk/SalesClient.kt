@@ -121,6 +121,33 @@ class SalesClient(
     private var sessionEpoch = 0L
     private fun currentEpoch(): Long = synchronized(lock) { sessionEpoch }
 
+    /**
+     * Whether the stored token is a session adopted from [linkAccount] (a switched holder token),
+     * persisted next to it ([TokenStore.readLinkedSession]). Set only by a switch; cleared whenever
+     * the token is replaced by anything else — a re-mint, a 401 wipe, [restorePurchases],
+     * [clearUser]. A linkAccount that does not switch leaves it: the token is unchanged, so the
+     * session is still the switched one (the server answers "already the holder" on every re-link).
+     * Guarded by [lock].
+     */
+    private var linkedSession: Boolean = tokenStore.readLinkedSession()
+
+    /** Under [lock]. */
+    private fun setLinkedSession(linked: Boolean) {
+        if (linkedSession == linked) return
+        linkedSession = linked
+        tokenStore.writeLinkedSession(linked)
+    }
+
+    /** A linked session was replaced by this install's own: tell the app, so it links again. Never under [lock]. */
+    private fun announceSessionReplaced(how: String) {
+        SalesLog.info(SalesLog.Category.SDK, "the session adopted from linkAccount was replaced ($how) — announcing sessionReplaced")
+        try {
+            onSessionReplaced?.invoke()
+        } catch (e: Exception) {
+            SalesLog.warn(SalesLog.Category.SDK, "sessionReplaced listener threw: ${e.javaClass.simpleName}")
+        }
+    }
+
     /** The session a request is sent in: its epoch and the user token, read together under [lock]. */
     private class SessionSnapshot(val epoch: Long, val userToken: String?)
 
@@ -156,6 +183,13 @@ class SalesClient(
     private var _superProperties: Map<String, Any?> = emptyMap()
 
     val currentUser: SalesUser? get() = synchronized(lock) { _currentUser }
+
+    /**
+     * Called when a session adopted from [linkAccount] is replaced by this install's own (a tokenless
+     * re-mint after `403 token_key_mismatch`, or a non-attest 401 wipe). [SalesCentral] points it at
+     * [SalesCentral.sessionReplaced]. Must not block.
+     */
+    internal var onSessionReplaced: (() -> Unit)? = null
 
     private val _webCheckout = MutableStateFlow<WebCheckout?>(null)
 
@@ -469,6 +503,7 @@ class SalesClient(
         // restore can write over it (see [sessionEpoch]).
         synchronized(lock) {
             tokenStore.write(resp.token)
+            setLinkedSession(false)
             _currentUser = resp.user
             resp.products?.let { _configuredProducts = it }
             resp.paywalls?.let { pw -> _paywallsByKey = pw.associateBy { it.key } }
@@ -497,6 +532,7 @@ class SalesClient(
         synchronized(lock) {
             tokenStore.clear()
             tokenStore.clearClientId()
+            setLinkedSession(false)
             _currentUser = null
             _paywallsByKey = emptyMap()
             _remoteConfigCache = emptyMap()
@@ -784,7 +820,9 @@ class SalesClient(
      * for the whole account reach the phone. When the server answers `switched: true` with a
      * `token`, the phone adopts the account holder's session: the token is stored, the user
      * replaced, and one bundle refresh brings the holder's products, paywalls and web checkout.
-     * A failure of that refresh is logged; the switch stands.
+     * A failure of that refresh is logged; the switch stands. The adopted session is marked as
+     * linked: should a re-mint or a 401 later replace it with this install's own, the SDK emits
+     * [SalesCentral.sessionReplaced] so the app links again.
      *
      * Errors surface as [SalesError.Http] with the server's code (`invalid_firebase_token` 401,
      * `not_android` 403, `sandbox_mismatch` 409, `not_configured` 503, ...) and never wipe the
@@ -815,6 +853,7 @@ class SalesClient(
             // switch is stale (see [sessionEpoch]).
             synchronized(lock) {
                 tokenStore.write(token)
+                setLinkedSession(true)
                 _currentUser = user
                 sessionEpoch++
             }
@@ -1981,11 +2020,25 @@ class SalesClient(
             if (resp.status == 403 && err.error == "token_key_mismatch" &&
                 endpoint in assertedEndpoints && attachUserToken && !isAttestRetry
             ) {
+                var wasLinked = false
                 val current = synchronized(lock) {
-                    (epoch == sessionEpoch).also { if (it) tokenStore.clear() }
+                    (epoch == sessionEpoch).also {
+                        if (it) {
+                            wasLinked = linkedSession
+                            tokenStore.clear()
+                            setLinkedSession(false)
+                        }
+                    }
                 }
                 if (current) {
-                    ensureUser()
+                    // A tokenless re-mint resolves the install's clientId to its OWN user, never to
+                    // an account holder it had switched to: announce that, once the re-mint landed
+                    // (or failed), so the app's re-link finds a session to send.
+                    try {
+                        ensureUser()
+                    } finally {
+                        if (wasLinked) announceSessionReplaced("403 token_key_mismatch re-mint")
+                    }
                     return request(endpoint, method, body, attachUserToken, isAttestRetry = true)
                 }
             }
@@ -1999,9 +2052,12 @@ class SalesClient(
             if (resp.status == 401 && err.error !in attestErrorCodes && err.error !in sessionKeepingErrorCodes) {
                 // Only the session this request was sent in: a 401 for a pre-switch token that lands
                 // after linkAccount switched must not wipe the new session.
+                var wasLinked = false
                 val wiped = synchronized(lock) {
                     if (epoch != sessionEpoch) false else {
+                        wasLinked = linkedSession
                         tokenStore.clear()
+                        setLinkedSession(false)
                         _currentUser = null
                         _paywallsByKey = emptyMap()
                         _remoteConfigCache = emptyMap()
@@ -2009,8 +2065,12 @@ class SalesClient(
                         true
                     }
                 }
-                if (wiped) _webCheckout.value = null
-                else SalesLog.info(SalesLog.Category.SDK, "ignored a 401 for a request sent before an account switch")
+                if (wiped) {
+                    _webCheckout.value = null
+                    if (wasLinked) announceSessionReplaced("401 ${err.error}")
+                } else {
+                    SalesLog.info(SalesLog.Category.SDK, "ignored a 401 for a request sent before an account switch")
+                }
             }
             throw SalesError.Http(status = resp.status, errorCode = err.error, serverMessage = err.message)
         }

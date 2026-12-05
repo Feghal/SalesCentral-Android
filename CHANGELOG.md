@@ -19,6 +19,11 @@ source-compatible with 1.8.1; needs a server with the FreeKassa routes for the n
   the phone to the account holder. When the server answers `switched`, the SDK adopts the holder's session (user,
   products, retention, subscription are refreshed); a session epoch keeps a request that was in flight before the
   switch from undoing it.
+- **`SalesCentral.sessionReplaced: SharedFlow<Unit>`**: emits when the holder's session the phone adopted from
+  `linkAccount` is replaced by this install's own (a `403 token_key_mismatch` re-mint, or a 401 that wiped it) — the
+  phone then sees its original user until it links again, so link again on it (`ensureUser()` first after a 401). The
+  mark that a session came from a switch is stored next to the token (`TokenStore.readLinkedSession` /
+  `writeLinkedSession`, defaults keep custom stores compiling); a session the install minted itself never emits.
 - **FreeKassa rows in `currentSubscription`**: `SubscriptionDetail.platform`, `isWeb`, `displayName`, `status`,
   `isAutoRenewing`, `nextChargeAt`, `price` (`WebPrice`) and `failedAttempts` for a `freekassa` row.
 - **`cancelWebSubscription()` / `resumeWebSubscription()`** -> `WebSubscription`, on `SalesClient` and `SalesStore`

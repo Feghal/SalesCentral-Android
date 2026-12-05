@@ -44,6 +44,16 @@ interface TokenStore {
     fun clearAttestKeyId() {}
 
     /**
+     * Whether the stored user token came from `linkAccount` (SDK 1.9.0): the account holder's
+     * session the phone switched to, not the one this install mints for itself. The SDK sets and
+     * clears it together with the token; when such a session is replaced it emits
+     * [SalesCentral.sessionReplaced]. Default: not persisted — a custom store then remembers it for
+     * the process only.
+     */
+    fun readLinkedSession(): Boolean = false
+    fun writeLinkedSession(linked: Boolean) {}
+
+    /**
      * Last `analyticsOnly` the SERVER reported for this platform (SDK 1.3.0).
      * App configuration, not identity: [clear] / [clearClientId] leave it
      * alone. Default: never cached (`null`).
@@ -102,6 +112,7 @@ class SharedPrefsTokenStore(
         const val KEY_TOKEN = "user_token"
         const val KEY_CLIENT_ID = "client_id"
         const val KEY_ATTEST_KEY_ID = "attest_key_id"
+        const val KEY_LINKED_SESSION = "linked_session"
         const val KEY_SERVER_ANALYTICS_ONLY = "server_analytics_only"
         const val KEY_SERVER_INTEGRITY_TRUST = "server_integrity_trust_seconds"
         const val LEGACY_DEVICE_KEY_RETRY_AT = "device_key_retry_at_ms"
@@ -118,6 +129,11 @@ class SharedPrefsTokenStore(
     override fun readAttestKeyId(): String? = prefs.getString(KEY_ATTEST_KEY_ID, null)
     override fun writeAttestKeyId(id: String) { prefs.edit().putString(KEY_ATTEST_KEY_ID, id).apply() }
     override fun clearAttestKeyId() { prefs.edit().remove(KEY_ATTEST_KEY_ID).apply() }
+
+    override fun readLinkedSession(): Boolean = prefs.getBoolean(KEY_LINKED_SESSION, false)
+    override fun writeLinkedSession(linked: Boolean) {
+        prefs.edit().apply { if (linked) putBoolean(KEY_LINKED_SESSION, true) else remove(KEY_LINKED_SESSION) }.apply()
+    }
 
     override fun readServerAnalyticsOnly(): Boolean? =
         if (prefs.contains(KEY_SERVER_ANALYTICS_ONLY)) prefs.getBoolean(KEY_SERVER_ANALYTICS_ONLY, false) else null
@@ -138,6 +154,7 @@ class InMemoryTokenStore(initial: String? = null) : TokenStore {
     private var token: String? = initial
     private var clientId: String? = null
     private var attestKeyId: String? = null
+    private var linkedSession = false
     private var serverAnalyticsOnly: Boolean? = null
     private var serverIntegrityTrust: Int? = null
 
@@ -152,6 +169,9 @@ class InMemoryTokenStore(initial: String? = null) : TokenStore {
     override fun readAttestKeyId(): String? = synchronized(lock) { attestKeyId }
     override fun writeAttestKeyId(id: String) = synchronized(lock) { attestKeyId = id }
     override fun clearAttestKeyId() = synchronized(lock) { attestKeyId = null }
+
+    override fun readLinkedSession(): Boolean = synchronized(lock) { linkedSession }
+    override fun writeLinkedSession(linked: Boolean) = synchronized(lock) { linkedSession = linked }
 
     override fun readServerAnalyticsOnly(): Boolean? = synchronized(lock) { serverAnalyticsOnly }
     override fun writeServerAnalyticsOnly(value: Boolean) = synchronized(lock) { serverAnalyticsOnly = value }
