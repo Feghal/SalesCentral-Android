@@ -10,15 +10,18 @@ Web checkout (FreeKassa) for phones Google Play cannot bill, plus linking the ph
 source-compatible with 1.8.1; needs a server with the FreeKassa routes for the new calls.
 
 ### Added
-- **Billing countries in the user context.** The Play account's country (`playCountry`, asked of Play with a 3 s
-  wait; if Play answers later, the user context is refreshed, and the last answer Play gave this device is reused when
-  it cannot say) and the SIM's (`simCountry`) are sent to the server, which decides who is offered web payment.
+- **Billing countries in the user context** (`UserContext.billing`, the last parameter). The Play account's country
+  (`playCountry`) and the SIM's (`simCountry`) are sent to the server, which decides who is offered web payment. The
+  last country Play gave this device is remembered: with one remembered, the bootstrap goes at once; on a first
+  launch `start()` waits up to 3 s for Play. When Play answers later with a different country, the user context is
+  sent again (after the bootstrap, if that is still in flight).
 - **`webCheckout` as `WebCheckout` / `WebProduct` / `WebPrice`**, and **`SalesCentral.loadWebProducts()`**: the web
   products this user is offered (empty when none), prices as exact `BigDecimal` with an ISO currency.
 - **`linkAccount(firebaseIdToken)`** on `SalesClient` and `SalesStore` -> `LinkAccountResult(switched, user)`: ties
   the phone to the account holder. When the server answers `switched`, the SDK adopts the holder's session (user,
-  products, retention, subscription are refreshed); a session epoch keeps a request that was in flight before the
-  switch from undoing it.
+  products, retention, subscription are refreshed). A session epoch keeps a request that was in flight before the
+  switch — or before a restore or `clearUser()` — from writing the new session: not its token, user, credits,
+  retention, premium or subscription.
 - **`SalesCentral.sessionReplaced: SharedFlow<Unit>`**: emits when the holder's session the phone adopted from
   `linkAccount` is replaced by this install's own (a `403 token_key_mismatch` re-mint, or a 401 that wiped it) — the
   phone then sees its original user until it links again, so link again on it (`ensureUser()` first after a 401). The
@@ -38,7 +41,9 @@ source-compatible with 1.8.1; needs a server with the FreeKassa routes for the n
 
 ### Unchanged
 - Every Google Play path: products, purchases, restore, acknowledgement, retries, Play Integrity.
-- Apps that never call the new methods behave as on 1.8.1.
+- Apps that never call the new methods behave as on 1.8.1, except that every app now sends `billing` in the user
+  context, and on a first launch (no country remembered) `start()` waits up to 3 s for Play's country before the
+  bootstrap.
 
 ## [1.8.1] - 2026-12-03
 
