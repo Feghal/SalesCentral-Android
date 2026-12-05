@@ -74,6 +74,17 @@ class BillingCountryTest {
     }
 
     @Test
+    fun `UserContext keeps 1_8_1's parameter order - billing comes after metadata`() {
+        // Positional construction and destructuring written against 1.8.1 must still compile and mean the same.
+        val ctx = UserContext(null, null, null, null, null, null, null, mapOf("k" to "v"))
+        assertEquals(mapOf("k" to "v"), ctx.metadata)
+        assertNull(ctx.billing)
+        val (_, _, _, _, _, _, _, metadata, billing) = UserContext(metadata = mapOf("a" to 1), billing = BillingContext("RU", null))
+        assertEquals(mapOf("a" to 1), metadata)
+        assertEquals("RU", billing!!.playCountry)
+    }
+
+    @Test
     fun `an explicit context without billing sends none`() = runTest {
         val (client, transport) = clientWith("ru", "ru")
         transport.enqueue(200, TestFixtures.bundleJson())

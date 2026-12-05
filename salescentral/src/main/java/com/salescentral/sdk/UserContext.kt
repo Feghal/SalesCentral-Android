@@ -25,9 +25,12 @@ data class UserContext(
     var marketing: MarketingContext? = null,
     var consent: ConsentContext? = null,
     var push: PushContext? = null,
-    /** Play account and SIM countries; filled by the SDK, sent so the server can tell where the user pays from. */
-    var billing: BillingContext? = null,
     var metadata: Map<String, Any?>? = null,
+    /**
+     * Play account and SIM countries; filled by the SDK, sent so the server can tell where the user pays from.
+     * Last (1.9.0), so positional calls and destructuring written against 1.8.1 keep their meaning.
+     */
+    var billing: BillingContext? = null,
 ) {
     /**
      * SDK-managed stable client id (UUID), injected by [SalesClient] on
