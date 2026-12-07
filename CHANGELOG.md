@@ -4,7 +4,7 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
-## [1.9.0] - 2026-12-05
+## [1.9.0] - 2026-12-07
 
 Web checkout (FreeKassa) for phones Google Play cannot bill, plus linking the phone to an account. Additive and
 source-compatible with 1.8.1; needs a server with the FreeKassa routes for the new calls.

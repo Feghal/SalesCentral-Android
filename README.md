@@ -692,7 +692,7 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (349)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (378)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 
