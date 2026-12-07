@@ -4,6 +4,26 @@ All notable changes to the SalesCentral Android SDK are tracked here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semver](https://semver.org).
 
+## [1.9.1] - 2026-12-07
+
+Phones without Google Play get through on servers that admit phones Play Integrity cannot vouch for. Source- and
+behaviour-compatible with 1.9.0 on every phone with the Play Store and Play services.
+
+### Fixed
+- **A phone without the Play Store or Google Play services now says so.** Play Integrity answers such a phone (a Huawei
+  without Google services, a China-market phone) with `INTERNAL_ERROR` (-100) or not at all (0), Google's "try
+  again" codes, so the server asked it to retry forever and it never got an account, even with
+  `integrityUnverifiedAdmission` on. Before every token request the SDK now checks that `com.android.vending` and
+  `com.google.android.gms` are installed and enabled. If one is not, the call fails at once with `-2`
+  PLAY_STORE_NOT_FOUND or `-6` PLAY_SERVICES_NOT_FOUND, without asking Play (no 1 s + 3 s retries, no 25 s timeout).
+  The code reaches the server in the usual `unavailable:<code>` claim, which lets the phone in as an unverified user.
+  A lookup that cannot answer counts as present.
+
+### Added
+- **`<queries>` for `com.android.vending` and `com.google.android.gms`** in the SDK's manifest, merged into the app's.
+  Android 11+ hides other apps from a package lookup that the manifest does not name. Do not strip it with
+  `tools:node="remove"`, or every phone will look like it has no Play Store.
+
 ## [1.9.0] - 2026-12-07
 
 Web checkout (FreeKassa) for phones Google Play cannot bill, plus linking the phone to an account. Additive and

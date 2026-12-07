@@ -237,9 +237,17 @@ class PlayIntegrityAttestService internal constructor(
     private val deviceKeys: DeviceKeys = AndroidKeystoreDeviceKeys(),
     /** Where Keystore work runs (it blocks on an IPC); the tests pass a named thread. */
     private val io: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
+    /**
+     * Whether the Play Store and Play services are on the phone (1.9.1),
+     * asked before every token request; the tests pass a fixed answer.
+     */
+    private val googlePlay: GooglePlayPresence = GooglePlayPresence { null },
 ) : DeviceAttestService {
 
-    constructor(context: android.content.Context) : this(IntegrityManagerFactory.create(context.applicationContext))
+    constructor(context: android.content.Context) : this(
+        IntegrityManagerFactory.create(context.applicationContext),
+        googlePlay = GooglePlayPresence.of(context),
+    )
 
     override val isSupported: Boolean get() = true
     override val platform: String get() = "play_integrity"
@@ -297,6 +305,17 @@ class PlayIntegrityAttestService internal constructor(
         requestToken(clientDataHash)
 
     private suspend fun requestToken(clientDataHash: ByteArray): ByteArray {
+        // A phone without the Play Store or Play services: say which, with
+        // Google's code for it, instead of asking Play — which answers such a
+        // phone with a "try again" code (or not at all) that no retry fixes.
+        withContext(io) { googlePlay.missingCode() }?.let { code ->
+            throw SalesError.Network(
+                "play_integrity: ${codeName(code)} ($code): " +
+                    (if (code == IntegrityErrorCode.PLAY_STORE_NOT_FOUND) "the Play Store" else "Google Play services") +
+                    " is not installed or is disabled on this phone",
+                integrityErrorCode = code,
+            )
+        }
         // Classic-request nonce: base64 URL-safe, no padding/wrap. The server
         // recomputes exactly this from the challenge + body it received.
         val nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(clientDataHash)

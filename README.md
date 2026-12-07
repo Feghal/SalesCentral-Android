@@ -139,6 +139,18 @@ Store / Play services), `-16` CLOUD_PROJECT_NUMBER_IS_INVALID… surface as
 `SalesError.Network` with that `integrityErrorCode`, and the SDK logs them
 once at error level. A misconfigured app fails loudly; it does not open up.
 
+**A phone without Google Play** (1.9.1): before every token request the SDK
+checks that the Play Store (`com.android.vending`) and Google Play services
+(`com.google.android.gms`) are installed and enabled. If one is missing, the
+call fails at once with `-2` PLAY_STORE_NOT_FOUND or `-6`
+PLAY_SERVICES_NOT_FOUND, without asking Play. On such a phone (a Huawei
+without Google services, a China-market phone) Play itself answers
+`INTERNAL_ERROR` (-100) or nothing at all, which looks like an outage that a
+retry fixes. The SDK's manifest declares both packages in `<queries>`
+(Android 11+ hides other apps from a lookup otherwise); an app that strips the
+SDK's `<queries>` would make every phone look like it had no Play Store. A
+lookup that cannot answer counts as present, so Play is asked as before.
+
 A device that fails Play Integrity (rooted, uncertified, a modified app)
 is refused — `SalesError.Http` 401 `invalid_attestation` (first launch) or
 `invalid_assertion` — and gets no SalesCentral identity, except a flagged,
@@ -168,7 +180,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.Feghal:SalesCentral-Android:1.9.0")
+    implementation("com.github.Feghal:SalesCentral-Android:1.9.1")
 }
 ```
 
@@ -692,7 +704,7 @@ for tests via `SalesConfig(tokenStore = InMemoryTokenStore())` +
 
 ```bash
 cd sdk/android
-./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (378)
+./gradlew :salescentral:testDebugUnitTest   # JVM unit tests (383)
 ./gradlew :salescentral:assembleRelease     # AAR
 ```
 

@@ -2,4 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- GooglePlayPresence (1.9.1) looks these up before asking Play Integrity.
+         Android 11+ hides other apps from a lookup the manifest does not name
+         here, and every phone would look like it had no Play Store. -->
+    <queries>
+        <package android:name="com.android.vending" />
+        <package android:name="com.google.android.gms" />
+    </queries>
 </manifest>

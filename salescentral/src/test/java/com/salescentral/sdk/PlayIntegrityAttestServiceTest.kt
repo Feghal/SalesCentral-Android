@@ -317,4 +317,91 @@ class PlayIntegrityAttestServiceTest {
         val service = PlayIntegrityAttestService(FakeIntegrityManager(), retryDelaysMs = longArrayOf(0, 0), deviceKeys = SoftwareDeviceKeys(broken = true))
         assertEquals(null, service.createDeviceKey(service.generateKey()))
     }
+
+    // ------------------------------------------------------------------
+    // 1.9.1: a phone without Google Play
+    // ------------------------------------------------------------------
+    // Play Integrity runs through the Play Store and Play services. On a phone
+    // without them (a Huawei without Google services, a China-market phone)
+    // Play answered INTERNAL_ERROR (-100) or nothing at all (0) — "try again"
+    // codes — so the server asked it to retry forever. Asked first, the phone
+    // says what is missing, and a server that admits such phones lets it in.
+
+    @Test
+    fun `a phone without the Play Store says so at once, without asking Play`() = runTest {
+        val manager = FakeIntegrityManager().apply { answers += failure(IntegrityErrorCode.INTERNAL_ERROR) }
+        val service = PlayIntegrityAttestService(
+            manager, retryDelaysMs = longArrayOf(0, 0), googlePlay = GooglePlayPresence { IntegrityErrorCode.PLAY_STORE_NOT_FOUND },
+        )
+
+        val register = runCatching { service.attestKey("key-1", hash) }.exceptionOrNull() as SalesError.Network
+        val assert = runCatching { service.generateAssertion("key-1", hash) }.exceptionOrNull() as SalesError.Network
+
+        for (thrown in listOf(register, assert)) {
+            assertEquals(IntegrityErrorCode.PLAY_STORE_NOT_FOUND, thrown.integrityErrorCode)
+            assertTrue(thrown.message!!, thrown.message!!.contains("play_integrity: PLAY_STORE_NOT_FOUND (-2)"))
+        }
+        assertEquals("Play is never asked (no 1 s + 3 s retries, no 25 s wait)", 0, manager.nonces.size)
+    }
+
+    @Test
+    fun `a phone without Play services says so at once`() = runTest {
+        val manager = FakeIntegrityManager().apply { answers += token("never-used") }
+        val service = PlayIntegrityAttestService(
+            manager, retryDelaysMs = longArrayOf(0, 0), googlePlay = GooglePlayPresence { IntegrityErrorCode.PLAY_SERVICES_NOT_FOUND },
+        )
+
+        val thrown = runCatching { service.attestKey("key-1", hash) }.exceptionOrNull() as SalesError.Network
+
+        assertEquals(IntegrityErrorCode.PLAY_SERVICES_NOT_FOUND, thrown.integrityErrorCode)
+        assertEquals(0, manager.nonces.size)
+    }
+
+    @Test
+    fun `with Google Play on the phone, Play is asked as before`() = runTest {
+        val manager = FakeIntegrityManager().apply { answers += token("integrity-token-3") }
+        val service = PlayIntegrityAttestService(manager, retryDelaysMs = longArrayOf(0, 0), googlePlay = GooglePlayPresence { null })
+
+        assertArrayEquals("integrity-token-3".toByteArray(), service.generateAssertion("key-1", hash))
+        assertEquals(1, manager.nonces.size)
+    }
+
+    @Test
+    fun `what is missing, from what the package manager says`() {
+        fun missing(store: Boolean?, services: Boolean?): Int? = GooglePlayPresence.fromLookup { pkg ->
+            when (pkg) {
+                "com.android.vending" -> store
+                "com.google.android.gms" -> services
+                else -> error("asked about $pkg")
+            }
+        }.missingCode()
+
+        assertEquals("both installed and enabled", null, missing(store = true, services = true))
+        assertEquals(IntegrityErrorCode.PLAY_STORE_NOT_FOUND, missing(store = false, services = true))
+        assertEquals(IntegrityErrorCode.PLAY_SERVICES_NOT_FOUND, missing(store = true, services = false))
+        assertEquals("neither (a Huawei without Google services)", IntegrityErrorCode.PLAY_STORE_NOT_FOUND, missing(store = false, services = false))
+        // The package manager could not answer: never guess "missing" — that
+        // would make a phone with Google Play an unverified user. Ask Play.
+        assertEquals(null, missing(store = null, services = null))
+        assertEquals(null, missing(store = null, services = true))
+        assertEquals(IntegrityErrorCode.PLAY_SERVICES_NOT_FOUND, missing(store = null, services = false))
+    }
+
+    @Test
+    fun `the manifest declares the Google Play packages it looks up`() {
+        // Android 11+ hides other apps from a lookup unless the manifest names
+        // them in <queries>. Without this, EVERY phone would look like it had
+        // no Play Store, and every new user would start unverified.
+        val manifest = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(java.io.File("src/main/AndroidManifest.xml"))
+        val queried = manifest.getElementsByTagName("queries").let { queries ->
+            (0 until queries.length).flatMap { i ->
+                val packages = (queries.item(i) as org.w3c.dom.Element).getElementsByTagName("package")
+                (0 until packages.length).map { j ->
+                    (packages.item(j) as org.w3c.dom.Element).getAttributeNS("http://schemas.android.com/apk/res/android", "name")
+                }
+            }
+        }
+        assertTrue("$queried", queried.containsAll(listOf("com.android.vending", "com.google.android.gms")))
+    }
 }
